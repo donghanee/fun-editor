@@ -1,0 +1,20 @@
+// Modified for Funiz Editor. Original Fulgur license and notices apply.
+pub mod about;
+pub(crate) mod application_close;
+
+pub mod file_browser;
+pub mod file_watcher;
+pub mod jump_line;
+pub mod large_file_close;
+pub mod lossy_save;
+pub mod open_path;
+pub mod open_remote;
+pub mod path_browser;
+pub mod remote_path_browser;
+pub mod remote_url_combo;
+pub mod rename_tab;
+pub mod ssh_challenge;
+pub mod ssh_host_fingerprint;
+pub mod ssh_passphrase;
+pub mod ssh_password;
+pub mod ssh_username;

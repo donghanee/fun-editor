@@ -1,0 +1,246 @@
+// Modified for Funiz Editor. Original Fulgur license and notices apply.
+use super::super::{DecodedContents, binary_file_notice, decode_text_file};
+use super::{notice_file_name, read_failure_notice};
+use crate::fulgur::{
+    Fulgur,
+    editor_tab::{EditorTab, FromFileParams},
+    explorer::{OpenMode, OpenRequest},
+    state::file_modified_system_time,
+};
+use gpui_kit::component::{WindowExt, notification::NotificationType};
+use gpui_kit::{AsyncWindowContext, Context, SharedString, WeakEntity, Window};
+use std::path::Path;
+use std::time::SystemTime;
+
+/// Result of reading and classifying a file on the background executor.
+enum FileReadOutcome {
+    /// A text file, with its modification time read just before its contents.
+    Decoded {
+        decoded: DecodedContents,
+        disk_modified: Option<SystemTime>,
+    },
+    Unsupported,
+}
+
+impl Fulgur {
+    /// Focus an existing tab for a local path and resolve modified-content conflicts.
+    ///
+    /// ### Arguments
+    /// - `path`: The path being opened again
+    /// - `tab_index`: The index of the existing tab for this path
+    /// - `window`: The active window context
+    /// - `cx`: The application context
+    pub(super) fn focus_existing_local_tab_for_open(
+        &mut self,
+        path: &Path,
+        tab_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_modified = self
+            .tabs
+            .get(tab_index)
+            .and_then(|tab| tab.read(cx).as_editor())
+            .is_some_and(|editor_tab| editor_tab.modified);
+
+        // Activate the tab before any prompt opens, so the prompt keeps the keyboard
+        // focus and hands it back to this tab once dismissed.
+        self.set_active_tab(tab_index, window, cx);
+        let conflict_prompt_open = self.file_watch_state.open_conflict_dialogs.contains(path);
+
+        if !is_modified {
+            log::debug!(
+                "Tab for {} is already open and not modified; focusing existing tab",
+                path.display()
+            );
+        } else if conflict_prompt_open {
+            log::debug!(
+                "Tab for {} already shows an external-change prompt; not asking twice",
+                path.display()
+            );
+        } else {
+            log::debug!(
+                "Tab for {} has unsaved changes; asking user which version to keep",
+                path.display()
+            );
+            if let Some(tab_id) = self.active_tab_id {
+                self.show_reopen_modified_file_dialog(path, tab_id, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Internal helper function to open a file from a path. This function handles reading the file, detecting encoding, and creating the editor tab
+    ///
+    /// ### Arguments
+    /// - `view`: The view entity (`WeakEntity`)
+    /// - `window`: The async window context
+    /// - `path`: The path to the file to open
+    /// - `read_only`: Whether the new tab must be read-only even if the session is not
+    ///
+    /// ### Returns
+    /// - `None`: If the file could not be opened
+    /// - `Some(())`: If the file was opened successfully
+    pub(super) async fn open_file_from_path(
+        view: &WeakEntity<Self>,
+        window: &mut AsyncWindowContext,
+        path: &Path,
+        read_only: bool,
+        request: OpenRequest,
+    ) -> Option<()> {
+        log::debug!("Attempting to open file: {}", path.display());
+        let canonical_path = path.to_path_buf();
+        if !request.is_explorer()
+            && std::fs::metadata(path).is_ok_and(|metadata| {
+                metadata.len() > crate::fulgur::editor_tab::LARGE_FILE_THRESHOLD_BYTES
+            })
+        {
+            let file_name = notice_file_name(path);
+            window
+                .update(|window, cx| {
+                    window.push_notification(
+                        (
+                            NotificationType::Info,
+                            SharedString::from(format!(
+                                "Opening large file '{file_name}', this may take a moment..."
+                            )),
+                        ),
+                        cx,
+                    );
+                })
+                .ok();
+        }
+        let read_path = canonical_path.clone();
+        let from_explorer = request.is_explorer();
+        let outcome = window
+            .background_executor()
+            .spawn(async move { read_for_open(&read_path, from_explorer) })
+            .await;
+        let mode = request.finish()?;
+        let path = canonical_path.as_path();
+        window
+            .update(|window, cx| {
+                _ = view.update(cx, |this, cx| {
+                    let (decoded, disk_modified) = match outcome {
+                        Ok(FileReadOutcome::Decoded {
+                            decoded,
+                            disk_modified,
+                        }) => (decoded, disk_modified),
+                        Ok(FileReadOutcome::Unsupported) => {
+                            match mode {
+                                OpenMode::Preview => {}
+                                OpenMode::Keep | OpenMode::Background => {
+                                    super::super::external_file::ExternalFile::Local(
+                                        canonical_path.clone(),
+                                    )
+                                    .launch(window, cx);
+                                }
+                                OpenMode::Regular | OpenMode::Recent => window.push_notification(
+                                    (
+                                        NotificationType::Warning,
+                                        SharedString::from(binary_file_notice(&notice_file_name(
+                                            path,
+                                        ))),
+                                    ),
+                                    cx,
+                                ),
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            window.push_notification(
+                                (
+                                    NotificationType::Error,
+                                    SharedString::from(read_failure_notice("open", path, &error)),
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                    };
+                    if let Some(index) = this.find_tab_by_path(&canonical_path, cx) {
+                        this.focus_open_editor(index, mode, window, cx);
+                        return;
+                    }
+                    let new_tab_id = this.allocate_tab_id();
+                    let mut editor_tab = EditorTab::from_file(
+                        FromFileParams {
+                            id: new_tab_id,
+                            path: path.to_path_buf(),
+                            contents: decoded.content,
+                            encoding: decoded.encoding,
+                            is_modified: false,
+                            file_last_modified: disk_modified,
+                        },
+                        window,
+                        cx,
+                        &this.settings.editor_settings,
+                    );
+                    editor_tab.lossy_decode = decoded.lossy;
+                    if read_only || Fulgur::shared_state(cx).read_only_session {
+                        editor_tab.make_read_only(cx);
+                    }
+                    let editor_tab_index = this.place_open_editor_tab(editor_tab, mode, window, cx);
+                    this.maybe_open_markdown_preview_for_editor(editor_tab_index, cx);
+                    this.watch_file(path);
+                    if crate::fulgur::ui::log_view::opens_as_log_by_default(path)
+                        && let Some(tab_id) =
+                            this.tabs.get(editor_tab_index).map(|tab| tab.read(cx).id())
+                    {
+                        this.activate_log_view(tab_id, window, cx);
+                    }
+                    this.restore_explorer_focus(mode, window, cx);
+                    this.record_opened_tab(editor_tab_index, mode, cx);
+                    log::debug!("File opened successfully in new tab: {}", path.display());
+                    this.save_state_async(cx, window);
+                    cx.notify();
+                });
+            })
+            .ok();
+        Some(())
+    }
+}
+
+/// Inspect the header before reading an entire Explorer file. This also allows
+/// the default app to handle local files above the editor's memory limit.
+fn read_for_open(path: &Path, from_explorer: bool) -> std::io::Result<FileReadOutcome> {
+    use super::super::encoding::{BINARY_SNIFF_LEN, MAX_DOCUMENT_BYTES, looks_binary};
+    use std::io::{BufRead, BufReader, Seek};
+
+    let disk_modified = file_modified_system_time(path);
+    if from_explorer {
+        let meta = std::fs::metadata(path)?;
+        if meta.is_dir() {
+            return Err(std::io::Error::other(crate::fulgur::i18n::tr(
+                "Directory links are not expanded.",
+                "폴더 심볼릭 링크는 확장하지 않습니다.",
+            )));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::other(crate::fulgur::i18n::tr(
+                "Not a regular file",
+                "일반 파일이 아닙니다",
+            )));
+        }
+        if meta.len() > MAX_DOCUMENT_BYTES {
+            return Ok(FileReadOutcome::Unsupported);
+        }
+    }
+    let mut file = std::fs::File::open(path)?;
+    if from_explorer {
+        let mut reader = BufReader::with_capacity(BINARY_SNIFF_LEN, &mut file);
+        if looks_binary(reader.fill_buf()?) {
+            return Ok(FileReadOutcome::Unsupported);
+        }
+        reader.rewind()?;
+    }
+    let bytes = super::super::read_document(file)?;
+    Ok(
+        decode_text_file(bytes).map_or(FileReadOutcome::Unsupported, |decoded| {
+            FileReadOutcome::Decoded {
+                decoded,
+                disk_modified,
+            }
+        }),
+    )
+}

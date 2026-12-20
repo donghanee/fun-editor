@@ -1,0 +1,234 @@
+// Modified for Funiz Editor. Original Fulgur license and notices apply.
+use crate::fulgur::{
+    Fulgur,
+    shared_state::SharedAppState,
+    ui::notifications::update_notification::make_update_notification,
+    utils::updater::{UpdateInfo, check_for_updates},
+    window_manager::WindowManager,
+};
+use gpui_kit::component::{WindowExt, notification::NotificationType};
+use gpui_kit::{App, BorrowAppContext, Context, SharedString, Window};
+use std::time::Duration;
+
+/// Delay before the startup update check, so it does not compete with window restoration
+const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(5);
+
+impl Fulgur {
+    /// Whether this build may offer the direct-download update flow.
+    ///
+    /// Mac App Store builds receive updates through the App Store, so they must not point
+    /// users at downloads outside it. Every other distribution keeps the release-page flow.
+    ///
+    /// ### Returns
+    /// - `bool`: `false` for macOS builds with the `mac-app-store` feature, `true` otherwise
+    pub(crate) const fn direct_updates_enabled() -> bool {
+        !cfg!(all(target_os = "macos", feature = "mac-app-store"))
+    }
+
+    /// Open the release page when an update is already known, otherwise check for updates and report the outcome
+    ///
+    /// Does nothing in Mac App Store builds, where the App Store delivers updates.
+    ///
+    /// ### Arguments
+    /// - `window`: The window context
+    /// - `cx`: The application context
+    pub fn check_for_updates(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !Self::direct_updates_enabled() {
+            log::info!("Ignoring the direct update check: updates come from the Mac App Store");
+            return;
+        }
+        if let Err(error) = open::that_detached("https://github.com/donghanee/fun-editor/releases")
+        {
+            window.push_notification(
+                (
+                    NotificationType::Error,
+                    SharedString::from(error.to_string()),
+                ),
+                cx,
+            );
+        }
+    }
+
+    /// Check for updates once, shortly after startup, and announce a newer release in the focused window
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    pub fn spawn_startup_update_check(cx: &mut App) {
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(STARTUP_UPDATE_CHECK_DELAY)
+                .await;
+            log::info!("Checking for updates...");
+            let result = cx
+                .background_executor()
+                .spawn(async move { check_for_updates(env!("CARGO_PKG_VERSION")) })
+                .await;
+            match result {
+                Ok(Some(update_info)) => {
+                    cx.update(|cx| Self::announce_available_update(update_info, cx));
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!("Failed to check for updates: {e}"),
+            }
+        })
+        .detach();
+    }
+
+    /// Announce a newer release in the target window, or only record it when no window is open
+    ///
+    /// ### Arguments
+    /// - `update_info`: The newer release found by the update check
+    /// - `cx`: The application context
+    fn announce_available_update(update_info: UpdateInfo, cx: &mut App) {
+        let Some((handle, _)) = WindowManager::target_window(cx) else {
+            cx.update_global::<SharedAppState, _>(|shared, _| {
+                shared.available_update = Some(update_info);
+            });
+            return;
+        };
+        if let Err(e) = handle.update(cx, |_, window, cx| {
+            Self::record_available_update(update_info, window, cx);
+        }) {
+            log::error!("Failed to announce the available update: {e}");
+        }
+    }
+
+    /// Record a newer release as the lasting update state and show its toast
+    ///
+    /// ### Arguments
+    /// - `update_info`: The newer release found by the update check
+    /// - `window`: The window showing the toast
+    /// - `cx`: The application context
+    pub(crate) fn record_available_update(
+        update_info: UpdateInfo,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        log::info!(
+            "Update available: {} -> {}",
+            update_info.current_version,
+            update_info.latest_version
+        );
+        window.push_notification(make_update_notification(&update_info), cx);
+        cx.update_global::<SharedAppState, _>(|shared, _| {
+            shared.available_update = Some(update_info);
+        });
+    }
+}
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod tests {
+    use crate::fulgur::{
+        Fulgur, shared_state::SharedAppState, ui::menus::CheckForUpdates,
+        utils::updater::UpdateInfo,
+    };
+    use crate::test_support::{setup_fulgur_with_root, temp_test_path};
+    use gpui_kit::{App, OwnedMenuItem, TestAppContext};
+    use std::path::Path;
+
+    /// Build a newer release as the update check would report it.
+    ///
+    /// ### Returns
+    /// - `UpdateInfo`: A release newer than the running version
+    fn newer_release() -> UpdateInfo {
+        UpdateInfo {
+            current_version: "0.13.0".to_string(),
+            latest_version: "99.0.0".to_string(),
+            is_newer: true,
+            download_url: "https://github.com/donghanee/fun-editor/releases/tag/v99.0.0"
+                .to_string(),
+            release_notes: String::new(),
+        }
+    }
+
+    /// Check the Fun Editor menu by action so this assertion works in either language.
+    fn assert_app_menu_omits_update(cx: &App) {
+        let menu = cx
+            .get_menus()
+            .expect("menus installed")
+            .into_iter()
+            .find(|menu| menu.name == "Fun Editor")
+            .expect("Fun Editor menu present");
+        assert!(!menu.items.iter().any(|item| matches!(
+            item, OwnedMenuItem::Action { action, .. } if action.partial_eq(&CheckForUpdates)
+        )));
+    }
+
+    #[gpui_kit::test]
+    fn test_available_update_survives_renders(cx: &mut TestAppContext) {
+        let (_fulgur, mut visual_cx) = setup_fulgur_with_root(cx);
+        visual_cx.update(|window, cx| {
+            Fulgur::record_available_update(newer_release(), window, cx);
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let latest_version = visual_cx.update(|_, cx| {
+            cx.global::<SharedAppState>()
+                .available_update
+                .as_ref()
+                .map(|update| update.latest_version.clone())
+        });
+        assert_eq!(latest_version.as_deref(), Some("99.0.0"));
+    }
+
+    /// Check whether the application menus list a file in the "Recent Files" submenu.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    /// - `file`: The recent file to look for
+    ///
+    /// ### Returns
+    /// - `bool`: `true` when the submenu has an entry labelled with the file path
+    fn menus_list_recent_file(cx: &App, file: &Path) -> bool {
+        let label = file.display().to_string();
+        cx.get_menus().is_some_and(|menus| {
+            menus
+                .into_iter()
+                .flat_map(|menu| menu.items)
+                .filter_map(|item| match item {
+                    OwnedMenuItem::Submenu(submenu) if submenu.name == "Recent Files" => {
+                        Some(submenu.items)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .any(|item| matches!(item, OwnedMenuItem::Action { name, .. } if name == label))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn test_menu_rebuild_omits_update_entry(cx: &mut TestAppContext) {
+        let (fulgur, mut visual_cx) = setup_fulgur_with_root(cx);
+        visual_cx.update(|_, cx| Fulgur::register_app_menus_observer(cx));
+        let first_file = temp_test_path("update_menu_first.txt");
+        visual_cx.update(|_, cx| {
+            fulgur.update(cx, |this, cx| {
+                this.record_recent_file(first_file.clone(), cx);
+            });
+        });
+        visual_cx.run_until_parked();
+        assert!(
+            visual_cx.update(|_, cx| menus_list_recent_file(cx, &first_file)),
+            "recording a recent file must rebuild the menus with it"
+        );
+        visual_cx.update(|_, cx| assert_app_menu_omits_update(cx));
+        visual_cx.update(|window, cx| {
+            Fulgur::record_available_update(newer_release(), window, cx);
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, cx| assert_app_menu_omits_update(cx));
+        let second_file = temp_test_path("update_menu_second.txt");
+        visual_cx.update(|_, cx| {
+            fulgur.update(cx, |this, cx| {
+                this.record_recent_file(second_file.clone(), cx);
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|_, cx| assert_app_menu_omits_update(cx));
+        assert!(
+            visual_cx.update(|_, cx| menus_list_recent_file(cx, &second_file)),
+            "recording a recent file must rebuild the menus with it"
+        );
+    }
+}

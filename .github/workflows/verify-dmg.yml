@@ -1,0 +1,54 @@
+name: Verify macOS installer
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag with an Apple-notarized DMG and SHA-256 file
+        required: true
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify, install and launch with a fresh profile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/install"
+          mkdir -p "$dest/mount" "$dest/Applications"
+          cd "$dest"
+          [[ "$TAG" =~ ^funiz-v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]]
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.dmg*'
+          shasum -a 256 -c *.sha256
+          xcrun stapler validate ./*.dmg
+          spctl --assess --type open --context context:primary-signature ./*.dmg
+          hdiutil attach -readonly -nobrowse -mountpoint "$dest/mount" ./*.dmg
+          bundle="Fun Editor.app"
+          if [[ "$TAG" == funiz-v0.1.0 && ! -d "$dest/mount/$bundle" ]]; then
+            bundle="Funiz Editor.app"
+          fi
+          app="$dest/Applications/$bundle"
+          ditto "$dest/mount/$bundle" "$app"
+          hdiutil detach "$dest/mount"
+          xcrun stapler validate "$app"
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute -vv "$app"
+          echo 'Fresh installation smoke test' > "$dest/test.txt"
+          FUNIZ_EDITOR_DATA_DIR="$dest/profile" "$app/Contents/MacOS/funiz-editor" "$dest/test.txt" > "$dest/app.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in {1..60}; do
+            if sqlite3 "$dest/profile/state.db" "select count(*) from tabs where title='test.txt';" 2>/dev/null | grep -qx 1; then exit 0; fi
+            kill -0 "$pid" || { cat "$dest/app.log"; exit 1; }
+            sleep 1
+          done
+          cat "$dest/app.log"
+          exit 1

@@ -1,0 +1,201 @@
+// Modified for Fun Editor. Original Fulgur license and notices apply.
+use crate::fulgur::{
+    Fulgur,
+    explorer::OpenMode,
+    tab::{Tab, TabId},
+    ui::{
+        components_utils::UNTITLED,
+        tabs::{
+            editor_tab::{EditorTab, FromDuplicateParams},
+            settings_tab::SettingsTab,
+        },
+    },
+};
+use gpui_kit::component::select::{SearchableVec, SelectEvent};
+use gpui_kit::{App, Context, SharedString, Window};
+
+impl Fulgur {
+    /// Create a new tab
+    ///
+    /// ### Arguments
+    /// - `window`: The window to create the tab in
+    /// - `cx`: The application context
+    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.allocate_tab_id();
+        let tab = Tab::Editor(EditorTab::new(
+            id,
+            format!("{UNTITLED} {id}"),
+            window,
+            cx,
+            &self.settings.editor_settings,
+        ));
+        self.tabs.push(tab.into_entity(cx));
+        self.activate_tab(id, window, cx);
+        self.save_state_async(cx, window);
+    }
+
+    /// Return the id of the last tab when it is an empty, unsaved scratch buffer
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `Some(TabId)`: The id of the reusable last editor tab.
+    /// - `None`: If the last tab is missing, not an editor, has a file, or has non-whitespace content.
+    fn reusable_scratch_tab_id(&self, cx: &App) -> Option<TabId> {
+        let Tab::Editor(editor) = self.tabs.last()?.read(cx) else {
+            return None;
+        };
+        if editor.is_blank_scratch(cx) {
+            Some(editor.id)
+        } else {
+            None
+        }
+    }
+
+    /// Place a freshly built editor tab, reusing a trailing empty scratch tab
+    ///
+    /// ### Arguments
+    /// - `tab`: The editor tab to place
+    /// - `window`: The window context
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `usize`: The index where the tab was placed.
+    pub fn place_editor_tab_reusing_scratch(
+        &mut self,
+        tab: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if let Some(scratch_id) = self.reusable_scratch_tab_id(cx) {
+            self.remove_tab_by_id(scratch_id, window, cx);
+        }
+        let id = tab.id();
+        self.tabs.push(tab.into_entity(cx));
+        self.activate_tab(id, window, cx);
+        self.tabs.len() - 1
+    }
+
+    /// Reuse the preview slot only after the replacement has loaded successfully.
+    pub(in crate::fulgur) fn place_open_editor_tab(
+        &mut self,
+        mut editor: EditorTab,
+        mode: OpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        editor.explorer_preview = mode == OpenMode::Preview;
+        let id = editor.id;
+        let tab = Tab::Editor(editor);
+        if mode == OpenMode::Background {
+            self.tabs.push(tab.into_entity(cx));
+            return self.tabs.len() - 1;
+        }
+        if mode.is_explorer()
+            && let Some((index, previous)) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| Some((i, t.read(cx).as_editor()?)))
+                .find(|(_, e)| e.explorer_preview)
+        {
+            let previous_id = previous.id;
+            if previous.has_unsaved_changes_for_snapshot(cx)
+                || self.inflight_saves.contains_key(&previous_id)
+                || self
+                    .latest_remote_save_request_by_tab
+                    .contains_key(&previous_id)
+            {
+                self.keep_editor_tab(index, window, cx);
+            } else {
+                self.remove_tab_by_id(previous_id, window, cx);
+                let index = index.min(self.tabs.len());
+                self.tabs.insert(index, tab.into_entity(cx));
+                self.activate_tab(id, window, cx);
+                return index;
+            }
+        }
+        self.place_editor_tab_reusing_scratch(tab, window, cx)
+    }
+
+    /// Open settings in a new tab or switch to existing settings tab
+    ///
+    /// ### Arguments
+    /// - `window`: The window to open settings in
+    /// - `cx`: The application context
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.read(cx), Tab::Settings(_)))
+        {
+            self.set_active_tab(index, window, cx);
+        } else {
+            let id = self.allocate_tab_id();
+            let tab = SettingsTab::new(id, &self.settings.editor_settings.font_family, window, cx);
+            let font_select_subscription = cx.subscribe(
+                &tab.font_family_select,
+                |this: &mut Self,
+                 _,
+                 ev: &SelectEvent<SearchableVec<SharedString>>,
+                 cx: &mut Context<Self>| {
+                    if let SelectEvent::Confirm(Some(value)) = ev {
+                        this.settings.editor_settings.font_family = value.to_string();
+                        let _ = this.update_and_propagate_settings(cx);
+                    }
+                },
+            );
+            self.font_select_subscription = Some(font_select_subscription);
+            let settings_tab = Tab::Settings(tab);
+            self.tabs.push(settings_tab.into_entity(cx));
+            self.activate_tab(id, window, cx);
+            self.save_state_async(cx, window);
+        }
+    }
+
+    /// Duplicate a tab and insert it immediately to the right of the original
+    ///
+    /// The duplicate is an editor tab with the same content, language, and encoding, but no
+    /// file path (it is treated as unsaved). Only editor tabs can be duplicated; calling this
+    /// with the index of a non-editor tab is a no-op.
+    ///
+    /// ### Arguments
+    /// - `index`: The index of the tab to duplicate
+    /// - `window`: The window context
+    /// - `cx`: The application context
+    pub fn duplicate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Tab::Editor(editor_tab)) = self.tabs.get(index).map(|tab| tab.read(cx)) else {
+            return;
+        };
+        let current_content = editor_tab.content.read(cx).text().to_string();
+        let language = editor_tab.language;
+        let title = editor_tab.title.clone();
+        let encoding = editor_tab.encoding.clone();
+        let lossy_decode = editor_tab.lossy_decode;
+        let read_only = editor_tab.read_only;
+        let settings = self.settings.editor_settings.clone();
+        let id = self.allocate_tab_id();
+        let mut new_tab = EditorTab::from_duplicate(
+            FromDuplicateParams {
+                id,
+                title,
+                current_content,
+                encoding,
+                lossy_decode,
+                language,
+            },
+            window,
+            cx,
+            &settings,
+        );
+        if read_only {
+            new_tab.make_read_only(cx);
+        }
+        let insert_pos = index + 1;
+        self.tabs
+            .insert(insert_pos, Tab::Editor(new_tab).into_entity(cx));
+        self.activate_tab(id, window, cx);
+        self.save_state_async(cx, window);
+    }
+}

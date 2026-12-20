@@ -1,0 +1,62 @@
+// Modified for Funiz Editor. Original Fulgur license and notices apply.
+use gpui_kit::Action;
+use gpui_kit::{SharedString, actions};
+use std::path::PathBuf;
+
+actions!(
+    fulgur,
+    [
+        NoneAction,
+        About,
+        Quit,
+        CloseWindow,
+        NewFile,
+        NewShell,
+        NewWindow,
+        OpenFile,
+        AddWorkspaceFolder,
+        ToggleExplorer,
+        QuickOpen,
+        OpenPath,
+        OpenRemote,
+        SaveFileAs,
+        SaveFile,
+        CloseFile,
+        CloseAllFiles,
+        FindInFile,
+        FindAndReplace,
+        SearchNext,
+        SearchPrevious,
+        SettingsTab,
+        GetTheme,
+        NextTab,
+        PreviousTab,
+        JumpToLine,
+        ClearRecentFiles,
+        SelectTheme,
+        CheckForUpdates,
+        PrintFile,
+        ToggleColorPicker,
+        ToggleSoftWrap,
+        ToggleCommandPalette,
+        ViewLog,
+        ShowRemoteUrlHistory,
+        GoToParentFolder,
+    ]
+);
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = fulgur, no_json)]
+pub struct SwitchTheme(pub SharedString);
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = fulgur, no_json)]
+pub struct OpenRecentFile(pub PathBuf);
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = fulgur, no_json)]
+pub struct DockActivateTab(pub PathBuf);
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = fulgur, no_json)]
+pub struct DockActivateTabByTitle(pub SharedString);

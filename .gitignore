@@ -1,0 +1,27 @@
+# Modified for Fun Editor. Original Fulgur license and notices apply.
+/target
+/THIRD-PARTY-LICENSES
+/THIRD-PARTY-LICENSES.*
+**/.DS_Store
+
+# Local credentials, signing material and release workspaces
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.ppk
+*.mobileprovision
+*.provisionprofile
+*.keychain-db
+id_rsa
+id_ed25519
+id_ecdsa
+*.dmg
+*.pkg
+*.msix
+.gitleaks-report.*
+__pycache__/

@@ -1,0 +1,7 @@
+// Windows resource file for embedding the application icon
+// This embeds the icon into the executable so it appears in Explorer
+
+// The icon with the lowest ID value is the application icon
+1 ICON "..\\..\\assets\\icon.ico"
+// Second icon used for file associations (referenced as index 1)
+2 ICON "..\\..\\assets\\file_icon.ico"

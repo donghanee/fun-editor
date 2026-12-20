@@ -1,0 +1,446 @@
+// Modified for Funiz Editor. Original Fulgur license and notices apply.
+mod constructors;
+mod csv_table;
+pub mod hex_color_provider;
+mod location;
+mod navigation;
+mod operations;
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod read_only_tests;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod tests;
+
+pub use csv_table::CsvTableDelegate;
+pub use location::TabLocation;
+pub use navigation::{Jump, extract_line_number};
+pub use operations::{replace_editor_range, replace_editor_text, replace_editor_text_undoable};
+
+use gpui_kit::component::input::{EditorState, InputState, Rope, TabSize};
+use gpui_kit::component::table::TableState;
+use gpui_kit::{App, AppContext, Context, Entity, SharedString, Window};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::SystemTime;
+
+use crate::fulgur::files::csv_support::{DEFAULT_DELIMITER, detect_delimiter, parse_csv};
+use crate::fulgur::languages::supported_languages::{SupportedLanguage, language_registry_name};
+use crate::fulgur::settings::EditorSettings;
+use crate::fulgur::ui::tabs::color_tag::ColorTag;
+use crate::fulgur::ui::tabs::tab::TabId;
+
+/// Byte-size threshold for large file mode.
+pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Whether a decoded buffer of the given byte length should open in large-file
+/// mode.
+///
+/// ### Arguments
+/// - `content_len`: Decoded content length in bytes
+///
+/// ### Returns
+/// - `bool`: `true` when the length exceeds `LARGE_FILE_THRESHOLD_BYTES`
+pub fn is_large_file(content_len: usize) -> bool {
+    content_len as u64 > LARGE_FILE_THRESHOLD_BYTES
+}
+
+/// Which surface a CSV-language tab is currently editing through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CsvViewMode {
+    Table,
+    Text,
+}
+
+/// Fingerprint of editor text used to reject stale asynchronous work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContentRevision {
+    hash: u64,
+    len: usize,
+}
+
+/// A single editor tab with its content and file metadata
+pub struct EditorTab {
+    pub id: TabId,
+    pub title: SharedString,
+    pub content: Entity<EditorState>,
+    pub location: TabLocation,
+    pub modified: bool,
+    pub(crate) explorer_preview: bool,
+    pub original_content_hash: u64,
+    pub original_content_len: usize,
+    /// Whether the original-content fingerprint represents a successfully
+    /// saved or loaded version of this file.
+    pub saved_baseline_known: bool,
+    pub restore_cursor: Option<gpui_kit::component::input::Position>,
+    pub remote_version: Option<[u8; 32]>,
+    pub encoding: String,
+    /// Whether the file was decoded lossily (undecodable bytes replaced).
+    pub lossy_decode: bool,
+    pub language: SupportedLanguage,
+    pub show_markdown_toolbar: bool,
+    pub show_markdown_preview: bool,
+    pub file_size_bytes: Option<u64>,
+    /// For a local file, the disk modification time of the version the buffer
+    /// is based on (set on open, reload, save and conflict resolution, never by
+    /// a later `stat`).
+    pub file_last_modified: Option<SystemTime>,
+    pub large_file: bool,
+    /// Whether the document color provider currently reports colors.
+    pub highlight_colors: bool,
+    /// Which surface a CSV tab edits through. Always `Text` for non-CSV tabs.
+    pub csv_view_mode: CsvViewMode,
+    /// The delimiter detected on open and preserved on save (CSV tabs only).
+    pub csv_delimiter: u8,
+    /// The lazily built table state. Dropped by the tab's content subscription
+    /// when the buffer changes from outside the table, and rebuilt by
+    /// `ensure_csv_table` on the next render.
+    pub csv_table: Option<Entity<TableState<CsvTableDelegate>>>,
+    /// Optional theme-relative color tag shown as the tab's border color.
+    pub color_tag: Option<ColorTag>,
+    /// Whether the log view (read-only live tail of `content`) is active for
+    /// this tab.
+    pub log_view: bool,
+    /// Whether the log view auto-scrolls to follow newly appended lines.
+    pub log_follow: bool,
+    /// Whether this tab is locked against edits for its whole lifetime by the
+    /// `--read-only` command-line flag. Set through `make_read_only`, and absent
+    /// from `TabState` so that it is never persisted.
+    pub read_only: bool,
+    /// Whether this is a restored remote tab whose file has not been read yet,
+    /// so its buffer says nothing about the remote file.
+    pub awaiting_remote_content: bool,
+    /// Subscription to the content entity keeping `modified` current. Owned by
+    /// the tab entity, attached by `Tab::attach_content_subscription`, and
+    /// replaced whenever the content entity is swapped.
+    ///
+    /// Kept private so `EditorTab` cannot be built with a struct literal outside
+    /// this module: every tab must go through a constructor, and therefore
+    /// through `make_input_state`, which owns the editor configuration.
+    content_subscription: Option<gpui_kit::Subscription>,
+}
+
+/// All state required to transfer an editor tab between windows
+pub struct TabTransferData {
+    pub title: SharedString,
+    pub content: String,
+    pub location: TabLocation,
+    pub modified: bool,
+    pub original_content_hash: u64,
+    pub original_content_len: usize,
+    /// Whether the transferred fingerprint represents a successfully saved or
+    /// loaded version of the file.
+    pub saved_baseline_known: bool,
+    pub restore_cursor: Option<gpui_kit::component::input::Position>,
+    pub remote_version: Option<[u8; 32]>,
+    pub encoding: String,
+    pub lossy_decode: bool,
+    pub language: SupportedLanguage,
+    pub show_markdown_toolbar: bool,
+    pub show_markdown_preview: bool,
+    pub file_size_bytes: Option<u64>,
+    pub file_last_modified: Option<SystemTime>,
+    pub cursor_position: gpui_kit::component::input::Position,
+    pub csv_view_mode: CsvViewMode,
+    pub csv_delimiter: u8,
+    pub color_tag: Option<ColorTag>,
+    pub log_view: bool,
+    pub read_only: bool,
+    pub awaiting_remote_content: bool,
+}
+
+/// Parameters for creating an editor tab as a duplicate of another
+pub struct FromDuplicateParams {
+    pub id: TabId,
+    pub title: SharedString,
+    pub current_content: String,
+    pub encoding: String,
+    pub lossy_decode: bool,
+    pub language: SupportedLanguage,
+}
+
+/// Compute the initial CSV view mode and delimiter for a freshly opened tab.
+///
+/// ### Arguments
+/// - `language`: The detected language of the tab
+/// - `content`: The file content, used to sniff the delimiter
+///
+/// ### Returns
+/// - `(CsvViewMode, u8)`: The initial view mode and delimiter
+pub(crate) fn initial_csv_state(language: SupportedLanguage, content: &str) -> (CsvViewMode, u8) {
+    if language == SupportedLanguage::Csv {
+        let mode = if is_large_file(content.len()) {
+            CsvViewMode::Text
+        } else {
+            CsvViewMode::Table
+        };
+        (mode, detect_delimiter(content))
+    } else {
+        (CsvViewMode::Text, DEFAULT_DELIMITER)
+    }
+}
+
+impl EditorTab {
+    /// Capture the current editor text as a lightweight revision token.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `ContentRevision`: A hash and byte length representing the current text
+    pub(crate) fn content_revision(&self, cx: &App) -> ContentRevision {
+        let (hash, len) = content_fingerprint_from_rope(self.content.read(cx).text());
+        ContentRevision { hash, len }
+    }
+
+    /// Lock this tab against edits for the rest of its lifetime.
+    ///
+    /// The buffer is locked here and not only by the rendered `Editor`, because a
+    /// tab that is not active is not rendered.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    pub fn make_read_only(&mut self, cx: &mut App) {
+        self.read_only = true;
+        self.content.update(cx, |state, cx| {
+            state.set_readonly(true, cx);
+        });
+    }
+
+    /// Flag this tab as a placeholder for a remote file that has not been read yet.
+    ///
+    /// The buffer is locked here and not only by the rendered `Editor`, because a
+    /// tab that is not active, or a CSV tab in table view, does not render one.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    pub fn mark_awaiting_remote_content(&mut self, cx: &mut App) {
+        self.awaiting_remote_content = true;
+        self.content.update(cx, |state, cx| {
+            state.set_readonly(true, cx);
+        });
+    }
+
+    /// Clear the placeholder state once the remote file's content is in the buffer.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    pub fn finish_awaiting_remote_content(&mut self, cx: &mut App) {
+        self.awaiting_remote_content = false;
+        let stays_locked = self.blocks_user_edits();
+        self.content.update(cx, |state, cx| {
+            state.set_readonly(stays_locked, cx);
+        });
+    }
+
+    /// Whether the user is currently prevented from editing this tab's buffer.
+    ///
+    /// ### Returns
+    /// - `true`: The tab is read-only, in log view, or awaiting its remote content
+    /// - `false`: The buffer can be edited
+    pub fn blocks_user_edits(&self) -> bool {
+        self.read_only || self.log_view || self.awaiting_remote_content
+    }
+
+    /// Whether this tab is an untitled tab holding nothing but whitespace.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `true`: The tab has no location and no meaningful content
+    /// - `false`: The tab holds a file or meaningful content
+    pub fn is_blank_scratch(&self, cx: &App) -> bool {
+        self.location.is_untitled()
+            && self
+                .content
+                .read(cx)
+                .text()
+                .chunks()
+                .all(|chunk| chunk.chars().all(char::is_whitespace))
+    }
+
+    /// Return the local filesystem path, if this tab holds a local file.
+    ///
+    /// ### Returns
+    /// - `Some(&PathBuf)`: The local path.
+    /// - `None`: If the tab is remote or untitled.
+    pub fn file_path(&self) -> Option<&PathBuf> {
+        self.location.local_path()
+    }
+
+    /// Build the CSV table state from the current text if it is not built yet.
+    ///
+    /// Cheap when the table exists: staleness is handled by
+    /// `invalidate_csv_table_on_external_change`, not by re-reading the buffer.
+    ///
+    /// ### Arguments
+    /// - `window`: The window the table is created in
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `Some(String)`: A warning to surface when the table could not be built
+    ///   safely and the tab fell back to text mode
+    /// - `None`: When the table was built (or already current)
+    pub fn ensure_csv_table(&mut self, window: &mut Window, cx: &mut App) -> Option<String> {
+        if self.large_file {
+            log::warn!("csv table requested for a large-file tab, falling back to text mode");
+            self.csv_view_mode = CsvViewMode::Text;
+            self.csv_table = None;
+            return None;
+        }
+        if self.csv_table.is_some() {
+            return None;
+        }
+        let text = self.content.read(cx).text().to_string();
+
+        let outcome = parse_csv(&text, self.csv_delimiter);
+        if outcome.dropped_records > 0 {
+            self.csv_view_mode = CsvViewMode::Text;
+            self.csv_table = None;
+            return Some(format!(
+                "{} malformed CSV row(s) could not be parsed. Showing raw text to avoid data loss.",
+                outcome.dropped_records
+            ));
+        }
+
+        let content = self.content.clone();
+        let dialog_input = cx.new(|cx| InputState::new(window, cx));
+        let delegate = CsvTableDelegate::new(outcome.data, outcome.dialect, content, dialog_input);
+        let columns_movable = !self.read_only;
+        let table = cx.new(|cx| {
+            TableState::new(delegate, window, cx)
+                .col_movable(columns_movable)
+                .cell_selectable(true)
+                .row_selectable(true)
+                .row_header(false)
+        });
+        CsvTableDelegate::attach_selection_tracking(&table, cx);
+
+        self.csv_table = Some(table);
+        None
+    }
+
+    /// Drop the CSV table when the buffer changed from outside it, so the next
+    /// `ensure_csv_table` rebuilds it from the new text. The table's own
+    /// commits keep it, preserving its selection and scroll state.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `true`: The table was dropped
+    /// - `false`: There was no table, or the change was the table's own commit
+    pub(crate) fn invalidate_csv_table_on_external_change(&mut self, cx: &mut App) -> bool {
+        let Some(table) = &self.csv_table else {
+            return false;
+        };
+        let own_commit = table.update(cx, |state, _| state.delegate_mut().take_own_commit());
+        if own_commit {
+            return false;
+        }
+        self.csv_table = None;
+        true
+    }
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Build a lightweight content fingerprint from a UTF-8 string.
+///
+/// ### Arguments
+/// - `content`: The content string to fingerprint
+///
+/// ### Returns
+/// - `(u64, usize)`: `(hash, byte_len)` for the content
+pub(crate) fn content_fingerprint_from_str(content: &str) -> (u64, usize) {
+    let hash = fnv1a_update(FNV_OFFSET_BASIS, content.as_bytes());
+    (hash, content.len())
+}
+
+/// Build a lightweight content fingerprint from a rope.
+///
+/// ### Arguments
+/// - `content`: The rope buffer to fingerprint
+///
+/// ### Returns
+/// - `(u64, usize)`: `(hash, byte_len)` for the content
+pub(crate) fn content_fingerprint_from_rope(content: &Rope) -> (u64, usize) {
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut byte_len = 0;
+    for chunk in content.chunks() {
+        hash = fnv1a_update(hash, chunk.as_bytes());
+        byte_len += chunk.len();
+    }
+    (hash, byte_len)
+}
+
+/// Parameters for creating an editor tab from a file
+pub struct FromFileParams {
+    pub id: TabId,
+    pub path: std::path::PathBuf,
+    pub contents: String,
+    pub encoding: String,
+    pub is_modified: bool,
+    /// Disk modification time of the version `contents` is based on.
+    pub file_last_modified: Option<SystemTime>,
+}
+
+/// Create a new editor state with syntax highlighting
+///
+/// ### Arguments
+/// - `window`: The window to create the editor state in
+/// - `cx`: The application context
+/// - `language_name`: The language registry name for syntax highlighting
+/// - `content`: The content of the editor state
+/// - `settings`: The settings for the editor state
+/// - `large_file`: Whether to open in large-file mode
+///
+/// ### Returns
+/// - `EditorState`: The new editor state
+fn make_input_state(
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+    language_name: &str,
+    content: Option<String>,
+    settings: &EditorSettings,
+    large_file: bool,
+) -> EditorState {
+    // In large-file mode, substitute a language with no registered grammar so
+    // the background tree-sitter parser short-circuits and never runs.
+    let language_name = if large_file {
+        language_registry_name(&SupportedLanguage::Plain)
+    } else {
+        language_name
+    };
+    let mut state = EditorState::new(window, cx)
+        .searchable(false)
+        .language(language_name.to_string())
+        .line_number(settings.show_line_numbers)
+        .indent_guides(settings.show_indent_guides && !large_file)
+        .tab_size(TabSize {
+            tab_size: settings.tab_size,
+            hard_tabs: !settings.use_spaces,
+        })
+        .soft_wrap(settings.soft_wrap && !large_file)
+        .auto_close(settings.auto_close_pairs)
+        .smart_indent(settings.smart_indent)
+        .folding(!large_file)
+        .show_whitespaces(settings.show_whitespaces && !large_file)
+        .default_value(content.unwrap_or_default());
+
+    if settings.highlight_colors && !large_file {
+        state.lsp_mut().document_color_provider =
+            Some(Rc::new(hex_color_provider::ColorHighlightProvider));
+    }
+
+    state
+}

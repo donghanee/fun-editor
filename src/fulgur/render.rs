@@ -1,0 +1,498 @@
+// Modified for Funiz Editor. Original Fulgur license and notices apply.
+use crate::fulgur::{
+    Fulgur,
+    tab::Tab,
+    ui::{self, dialogs::about::about},
+};
+use crate::register_action;
+use gpui_kit::component::{
+    ActiveTheme, StyledExt,
+    resizable::{ResizableState, h_resizable, resizable_panel},
+    v_flex,
+};
+use gpui_kit::{
+    Anchor, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Styled, Window, div, px,
+};
+
+impl Focusable for Fulgur {
+    /// Get the focus handle for the Fulgur instance
+    ///
+    /// ### Arguments
+    /// - `_cx`: The application context
+    ///
+    /// ### Returns
+    /// - `FocusHandle`: The focus handle for the Fulgur instance
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Fulgur {
+    /// Render the Fulgur instance
+    ///
+    /// ### Arguments
+    /// - `window`: The window to render the Fulgur instance in
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `impl IntoElement`: The rendered Fulgur instance
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.initialize_explorer(window, cx);
+        self.process_pending_initial_active_tab_activation(window, cx);
+        self.process_window_state_updates(window, cx);
+        self.process_shared_files_from_sync(window, cx);
+        self.process_pending_remote_files(window, cx);
+        if self.tabs.is_empty() {
+            self.active_tab_id = None;
+        }
+        self.handle_pending_transfer_scroll(window, cx);
+        self.handle_pending_tab_transfer(window, cx);
+        self.handle_pending_tab_removal(window, cx);
+        self.handle_pending_jump_to_line(window, cx);
+        self.sync_git_context(window, cx);
+        self.refresh_window_title(window, cx);
+        let active_tab_index = self.active_tab_index(cx);
+        let app_content = self.build_app_content_with_actions(active_tab_index, window, cx);
+        self.assemble_ui_tree(app_content, cx)
+    }
+}
+
+impl Fulgur {
+    /// Build the main application content with all action handlers
+    ///
+    /// ### Arguments
+    /// - `active_tab_index`: The index of the currently active tab (if any)
+    /// - `window`: The window to build the content for
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `impl IntoElement`: The fully constructed content area with all action handlers attached
+    fn build_app_content_with_actions(
+        &mut self,
+        active_tab_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mut app_content = div()
+            .id("app-content")
+            .key_context(ui::menus::KEY_CONTEXT_FULGUR)
+            .size_full()
+            .relative()
+            .group("")
+            .flex()
+            .flex_col()
+            .gap_0()
+            .track_focus(&self.focus_handle);
+        register_action!(app_content, cx, ui::menus::NewFile => new_tab);
+        register_action!(app_content, cx, ui::menus::NewShell => call Self::open_local_shell);
+        register_action!(app_content, cx, ui::menus::OpenFile => open_file);
+        register_action!(app_content, cx, ui::menus::OpenPath => show_open_from_path_dialog);
+        register_action!(app_content, cx, ui::menus::AddWorkspaceFolder => add_workspace_folder);
+        register_action!(app_content, cx, ui::menus::ToggleExplorer => toggle_explorer);
+        register_action!(app_content, cx, ui::menus::QuickOpen => quick_open);
+        register_action!(app_content, cx, ui::menus::OpenRemote => show_open_remote_dialog);
+        register_action!(app_content, cx, ui::menus::CloseAllFiles => close_all_tabs);
+        register_action!(app_content, cx, ui::menus::SaveFile => save_file);
+        register_action!(app_content, cx, ui::menus::SaveFileAs => save_file_as);
+        register_action!(app_content, cx, ui::menus::SettingsTab => open_settings);
+        register_action!(app_content, cx, ui::menus::FindInFile => find_in_file);
+        register_action!(app_content, cx, ui::menus::FindAndReplace => find_and_replace);
+        register_action!(app_content, cx, ui::menus::SearchNext => find_next(cx_only));
+        register_action!(app_content, cx, ui::menus::SearchPrevious => find_previous(cx_only));
+        register_action!(app_content, cx, ui::menus::ToggleColorPicker => toggle_color_picker);
+        register_action!(app_content, cx, ui::menus::ToggleCommandPalette => toggle_command_palette);
+        register_action!(app_content, cx, ui::menus::ViewLog => open_application_log);
+        register_action!(app_content, cx, ui::menus::NextTab => on_next_tab);
+        register_action!(app_content, cx, ui::menus::PreviousTab => on_previous_tab);
+        register_action!(app_content, cx, ui::menus::JumpToLine => show_jump_to_line_dialog);
+        register_action!(app_content, cx, ui::menus::SelectTheme => select_theme_sheet);
+        register_action!(app_content, cx, ui::menus::About => call about);
+        register_action!(app_content, cx, ui::menus::SwitchTheme => switch_to_theme(.0, no_window));
+        register_action!(app_content, cx, ui::tabs::tab_bar::CloseTabAction => on_close_tab_action(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::CloseTabsToLeft => on_close_tabs_to_left(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::CloseTabsToRight => on_close_tabs_to_right(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::CloseAllTabsAction => on_close_all_tabs_action(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::CloseAllOtherTabs => on_close_all_other_tabs_action(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::ShowInFileManager => on_show_in_file_manager(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::CopyPath => on_copy_path(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::DuplicateTab => on_duplicate_tab(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::SetTabColor => on_set_tab_color(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::RenameTab => on_rename_tab(&action));
+        register_action!(app_content, cx, ui::menus::OpenRecentFile => do_open_recent_file(.0));
+        register_action!(app_content, cx, ui::menus::CheckForUpdates => check_for_updates);
+        register_action!(app_content, cx, ui::menus::GetTheme => call_no_args ui::tabs::tab_bar::open_theme_repository);
+        register_action!(app_content, cx, ui::menus::NewWindow => open_new_window(cx_only));
+        register_action!(app_content, cx, ui::menus::ClearRecentFiles => clear_recent_files(cx_only));
+        register_action!(app_content, cx, ui::menus::CloseFile => close_active_tab);
+        register_action!(app_content, cx, ui::menus::PrintFile => print_file);
+        register_action!(app_content, cx, ui::menus::DockActivateTab => handle_dock_activate_tab(&action));
+        register_action!(app_content, cx, ui::menus::DockActivateTabByTitle => handle_dock_activate_tab_by_title(&action));
+        app_content =
+            app_content.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_external_paths_drop(paths, window, cx);
+            }));
+        let search_bar_visible = self.search_bar.read(cx).is_visible();
+        let markdown_toolbar_visible = self.markdown_toolbar_visible(cx);
+        let csv_toolbar_visible = self.csv_toolbar_visible(cx);
+        let color_picker_bar_visible = self.color_picker_bar.read(cx).is_visible();
+        // In the unified macOS layout the title bar hosts the tab bar, and it has to live
+        // inside `app-content`: tab context menu actions are dispatched along the focused
+        // node's ancestor chain, and every `register_action!` above sits on this element.
+        let unified_title_bar = self.settings.app_settings.uses_unified_title_bar();
+        // Resolve CSV text fallback before deciding whether to show text zoom controls.
+        let workspace = self.render_workspace(active_tab_index, window, cx);
+        if self.can_toggle_soft_wrap(cx) {
+            register_action!(app_content, cx, ui::menus::ToggleSoftWrap => toggle_soft_wrap(cx_only));
+        }
+        app_content = app_content
+            .children(unified_title_bar.then(|| self.title_bar.clone()))
+            .children((!unified_title_bar).then(|| self.tab_bar.clone()))
+            .children(Self::render_session_persistence_warning(cx))
+            .children(self.document_bar(cx))
+            .child(div().flex().flex_1().min_h_0().w_full().child(workspace))
+            .children(ui::motion::revealed_bar(
+                "markdown-toolbar-reveal",
+                markdown_toolbar_visible,
+                || self.markdown_toolbar.clone().into_any_element(),
+                window,
+                cx,
+            ))
+            .children(ui::motion::revealed_bar(
+                "csv-toolbar-reveal",
+                csv_toolbar_visible,
+                || self.csv_toolbar.clone().into_any_element(),
+                window,
+                cx,
+            ))
+            .children(ui::motion::revealed_bar(
+                "search-bar-reveal",
+                search_bar_visible,
+                || self.search_bar.clone().into_any_element(),
+                window,
+                cx,
+            ))
+            .children(ui::motion::revealed_bar(
+                "color-picker-bar-reveal",
+                color_picker_bar_visible,
+                || self.color_picker_bar.clone().into_any_element(),
+                window,
+                cx,
+            ));
+        if matches!(self.active_tab(cx), Some(Tab::Editor(_) | Tab::Shell(_))) {
+            app_content = app_content.child(self.status_bar.clone());
+        }
+        app_content = app_content.child(Self::render_external_file_drop_overlay(window, cx));
+        app_content
+    }
+
+    fn render_workspace(
+        &mut self,
+        active_tab_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let editor = v_flex()
+            .debug_selector(|| "workspace-editor".into())
+            .min_w_0()
+            .size_full()
+            .child(self.render_content_area(active_tab_index, window, cx));
+        if self.explorer.collapsed {
+            return editor.into_any_element();
+        }
+
+        let available = window.viewport_size().width;
+        let editor_min = px(240.).min(available * 0.5);
+        let max_width = available - editor_min;
+        let min_width = px(180.).min(max_width);
+        let preferred = Pixels::from(self.settings.app_settings.explorer_width);
+        h_resizable("workspace-split")
+            .child(
+                resizable_panel()
+                    .fixed()
+                    .size(preferred.clamp(min_width, max_width))
+                    .size_range(min_width..max_width)
+                    .child(self.render_explorer(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(editor_min..Pixels::MAX)
+                    .child(editor),
+            )
+            .on_resize(cx.listener(|this, split: &Entity<ResizableState>, _, cx| {
+                if let Some(width) = split.read(cx).sizes().first() {
+                    let width = u32::from(width.round());
+                    if width != this.settings.app_settings.explorer_width {
+                        this.settings.app_settings.explorer_width = width;
+                        let _ = this.update_and_propagate_settings(cx);
+                    }
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// Render a persistent warning when session recovery is running in memory only.
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context used to read shared storage state and theme colors
+    ///
+    /// ### Returns
+    /// - `Some(impl IntoElement)`: A warning banner describing the startup database failure
+    /// - `None`: Session state is backed by durable storage
+    fn render_session_persistence_warning(cx: &App) -> Option<impl IntoElement + use<>> {
+        let error = Self::shared_state(cx)
+            .state_writer
+            .persistence_error()?
+            .to_string();
+        Some(
+            div()
+                .id("session-persistence-warning")
+                .debug_selector(|| "session-persistence-warning".to_string())
+                .w_full()
+                .flex_none()
+                .px_3()
+                .py_2()
+                .bg(cx.theme().warning)
+                .text_color(cx.theme().warning_foreground)
+                .text_sm()
+                .child(crate::fulgur::i18n::format(
+format_args!("Session recovery is unavailable. Open tabs and unsaved buffers will be lost when Fun Editor closes. {error}"),
+format_args!("세션을 복구할 수 없습니다. Fun Editor를 종료하면 열린 탭과 저장하지 않은 내용이 사라집니다. {error}"),
+)),
+        )
+    }
+
+    /// Assemble the final UI tree around the main content
+    ///
+    /// Sheets, dialogs and notifications are not added here: the window's `Root`
+    /// hosts those layers itself once `gpui_kit::init` has run.
+    ///
+    /// ### Arguments
+    /// - `app_content`: The main content area (from `build_app_content_with_actions()`)
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `impl IntoElement`: The complete UI tree ready to be rendered
+    fn assemble_ui_tree(
+        &self,
+        app_content: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // Create root layout: TitleBar OUTSIDE of focus-tracked content, kept for the
+        // classic layout. The unified layout inverts this and nests the title bar inside
+        // `app-content`, because tab context menu actions dispatch along the focused node's
+        // ancestor chain and every `register_action!` sits on `app-content`.
+        let root_content = v_flex()
+            .size_full()
+            .children(
+                (!self.settings.app_settings.uses_unified_title_bar())
+                    .then(|| self.title_bar.clone()),
+            )
+            .child(app_content);
+        let mut root = div().size_full().child(root_content);
+        if let Some((position, menu)) = self
+            .editor_context_menu
+            .as_ref()
+            .map(|(pos, menu)| (*pos, menu.clone()))
+        {
+            root = root.child(
+                gpui_kit::deferred(
+                    gpui_kit::anchored()
+                        .position(position)
+                        .snap_to_window_with_margin(px(8.))
+                        .anchor(Anchor::TopLeft)
+                        .child(
+                            div()
+                                .font_family(cx.theme().font_family.clone())
+                                .cursor_default()
+                                .child(menu),
+                        ),
+                )
+                .with_priority(1),
+            );
+        }
+        root
+    }
+
+    /// Activate the initially restored tab after the first render pass.
+    ///
+    /// The first render builds the window's `Root` layers. Startup flows that can open
+    /// dialogs (like remote password prompts triggered by `set_active_tab`) must wait
+    /// until that initial render has completed.
+    ///
+    /// ### Arguments
+    /// - `window`: The window context
+    /// - `cx`: The application context
+    fn process_pending_initial_active_tab_activation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_rendered_once {
+            self.has_rendered_once = true;
+            if self.pending_initial_active_tab.is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
+        // Re-activate whichever tab is active now rather than the restored one: a file
+        // opened from the command line may have become active since the restore.
+        if let Some(restored_tab_id) = self.pending_initial_active_tab.take()
+            && let Some(index) = self
+                .tab_index_of(self.active_tab_id.unwrap_or(restored_tab_id), cx)
+                .or_else(|| self.tab_index_of(restored_tab_id, cx))
+        {
+            if self.tabs[index]
+                .read(cx)
+                .as_editor()
+                .is_some_and(|tab| tab.awaiting_remote_content)
+            {
+                return;
+            }
+            self.set_active_tab(index, window, cx);
+        }
+    }
+
+    /// Refresh the window title from the active tab's title
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    fn refresh_window_title(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.active_tab(cx).map(Tab::title);
+        if let Some(title) = title {
+            let name = cx
+                .global::<crate::fulgur::window_manager::WindowManager>()
+                .get_window_name(self.window_id);
+            if !self
+                .title_bar
+                .read(cx)
+                .title_matches(Some(title.as_ref()), name)
+            {
+                window.set_window_title(&format!("{title} - Fun Editor"));
+                self.set_title(Some(title), cx);
+            }
+        }
+    }
+
+    /// Render a visual overlay while external files are being dragged over the window.
+    ///
+    /// ### Arguments
+    /// - `window`: The window being rendered
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `impl IntoElement`: The rendered overlay
+    fn render_external_file_drop_overlay(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dragging = cx.has_active_drag();
+        let fade = ui::motion::presence(
+            "external-file-drop-overlay-fade",
+            dragging,
+            ui::motion::affordance(),
+            window,
+            cx,
+        );
+        div()
+            .id("external-file-drop-overlay")
+            .invisible()
+            .opacity(fade.progress)
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .left_0()
+            .flex()
+            .justify_center()
+            .items_center()
+            .border_2()
+            .border_dashed()
+            .border_color(cx.theme().primary.opacity(0.7))
+            .bg(cx.theme().muted.opacity(0.4))
+            .on_drag_move::<ExternalPaths>(|_, _, _| {})
+            .group_drag_over::<ExternalPaths>("", gpui_kit::Styled::visible)
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .rounded_sm()
+                    .text_color(cx.theme().primary)
+                    .font_bold()
+                    .child(crate::fulgur::i18n::text("Drop files to open")),
+            )
+    }
+}
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod tests {
+    use crate::test_support::{open_rendered_window, setup_fulgur_with_root};
+    use gpui_kit::{
+        Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
+    };
+
+    fn draw(view: &mut VisualTestContext) {
+        view.run_until_parked();
+        view.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn width(view: &mut VisualTestContext, selector: &'static str) -> Pixels {
+        view.debug_bounds(selector)
+            .expect("visible panel")
+            .size
+            .width
+    }
+
+    #[gpui_kit::test]
+    fn explorer_drag_resizes_editor_and_restores_preferred_width(cx: &mut TestAppContext) {
+        let (app, mut view) = setup_fulgur_with_root(cx);
+        draw(&mut view);
+        let panel = view.debug_bounds("workspace-panel").unwrap();
+        assert_eq!(panel.size.width, px(225.));
+        let initial_editor = width(&mut view, "workspace-editor");
+        let y = panel.center().y;
+        let drag = |view: &mut VisualTestContext, from: Pixels, to: Pixels| {
+            view.simulate_mouse_down(
+                point(from - px(2.), y),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            for x in [from + px(8.), to] {
+                view.simulate_mouse_move(point(x, y), Some(MouseButton::Left), Modifiers::none());
+            }
+            view.simulate_mouse_up(point(to, y), MouseButton::Left, Modifiers::none());
+            draw(view);
+        };
+        drag(&mut view, panel.right(), px(30.));
+        assert_eq!(width(&mut view, "workspace-panel"), px(180.));
+        drag(&mut view, px(180.), px(400.));
+        assert_eq!(width(&mut view, "workspace-panel"), px(400.));
+        assert_eq!(
+            width(&mut view, "workspace-editor"),
+            initial_editor - px(175.)
+        );
+
+        let toggle = |view: &mut VisualTestContext| {
+            view.update(|window, cx| app.update(cx, |app, cx| app.toggle_explorer(window, cx)));
+            draw(view);
+        };
+        toggle(&mut view);
+        assert!(view.debug_bounds("workspace-panel").is_none());
+        assert_eq!(
+            width(&mut view, "workspace-editor"),
+            initial_editor + px(225.)
+        );
+        toggle(&mut view);
+        assert_eq!(width(&mut view, "workspace-panel"), px(400.));
+
+        view.simulate_resize(size(px(550.), px(600.)));
+        draw(&mut view);
+        assert_eq!(width(&mut view, "workspace-panel"), px(310.));
+        assert_eq!(width(&mut view, "workspace-editor"), px(240.));
+
+        let (_, _, mut new_window) = open_rendered_window(cx);
+        draw(&mut new_window);
+        assert_eq!(width(&mut new_window, "workspace-panel"), px(400.));
+    }
+}

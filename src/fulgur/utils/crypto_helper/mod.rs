@@ -1,0 +1,21 @@
+// Modified for Funiz Editor. Original Fulgur license and notices apply.
+mod backend;
+mod crypto;
+mod keychain;
+
+pub use backend::init_keychain_backend;
+pub use crypto::{
+    ProfileKeyFailure, check_private_public_keys, decrypt_bytes, encrypt_bytes,
+    ensure_profile_keypair, generate_key_pair, is_valid_public_key, serialize,
+};
+pub use keychain::{
+    load_device_api_key_from_keychain, load_private_key_from_keychain,
+    save_device_api_key_to_keychain, save_private_key_to_keychain,
+};
+// Prefixes used to namespace per-profile entries inside the keychain.
+const PRIVATE_KEY_PREFIX: &str = "private_key";
+const DEVICE_API_KEY_PREFIX: &str = "device_api_key";
+
+const SERVICE_NAME: &str = "com.funiz.editor";
+
+pub(crate) mod ssh;

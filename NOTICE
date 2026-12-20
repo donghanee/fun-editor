@@ -1,0 +1,26 @@
+Fun Editor
+Copyright (c) 2026 Funiz and Fun Editor contributors
+
+This product includes software developed by PRRPCHT and Fulgur contributors.
+Fulgur, Copyright (c) 2025-2026 PRRPCHT
+https://github.com/fulgur-app/Fulgur/tree/50910d90d9d023749b3ce5123ad1834139c34c6e
+Fulgur v0.15.0 and the Fun Editor modifications are distributed under
+the Apache License, Version 2.0. See LICENCE.
+
+Funiz modified the editor, explorer, SSH/SFTP workflow, terminal integration,
+offline Markdown rendering, localization, tests and packaging. The original
+application icons (assets/icon.icns, icon.ico, icon.png, icon_square.png
+and their numbered PNG sizes) were replaced with Fun Editor artwork.
+Fun Editor is maintained independently of the Fulgur project.
+
+Additional acknowledgments
+- Interface icons include Lucide and Feather artwork (ISC and MIT).
+- File type icons are adapted from Seti UI by Jesse Weed (MIT).
+- The GitHub mark identifies a link to GitHub and belongs to GitHub.
+- Bundled themes in src/themes come from GPUI Kit (Apache-2.0).
+  The JSON files retain the authors' names and source links.
+  https://github.com/longbridge/gpui-kit/tree/main/themes
+
+Source checkouts include licenses/lucide.txt and licenses/seti-ui.txt.
+Binary packages include THIRD-PARTY-LICENSES with dependency licenses,
+asset credits, font notices and source locations for MPL-2.0 components.

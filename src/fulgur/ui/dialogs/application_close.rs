@@ -11,7 +11,7 @@ use gpui_kit::{
 use std::rc::Rc;
 
 use crate::fulgur::Fulgur;
-use crate::fulgur::files::file_operations::RemoteSaveContinuation;
+use crate::fulgur::files::file_operations::SaveContinuation;
 use crate::fulgur::ui::tabs::editor_tab::ContentRevision;
 use crate::fulgur::ui::tabs::tab::TabId;
 use crate::fulgur::window_manager::WindowManager;
@@ -84,6 +84,18 @@ impl Fulgur {
     /// - `cx`: The window entity context
     pub(crate) fn start_close_plan(&self, scope: CloseScope, cx: &mut Context<Self>) {
         let plan = ClosePlan::new(self.window_id, scope);
+        cx.defer(move |cx| Self::drive_close_plan(plan, cx));
+    }
+
+    /// Start an application close plan led by `initiator`, outside the current
+    /// entity update.
+    ///
+    /// ### Arguments
+    /// - `initiator`: Window whose quit request leads the plan, even when
+    ///   another window resumes the quit after its saves resolve
+    /// - `cx`: The application context
+    pub(crate) fn start_application_close_plan(initiator: WindowId, cx: &mut App) {
+        let plan = ClosePlan::new(initiator, CloseScope::Application);
         cx.defer(move |cx| Self::drive_close_plan(plan, cx));
     }
 
@@ -399,7 +411,7 @@ impl Fulgur {
                 }
             }
             LargeFileCloseChoice::Save => {
-                let resume: RemoteSaveContinuation = Rc::new(move |_, _, cx| {
+                let resume: SaveContinuation = Rc::new(move |_, _, cx| {
                     let plan = plan.clone();
                     cx.defer(move |cx| Self::drive_close_plan(plan, cx));
                 });
@@ -487,7 +499,10 @@ impl Fulgur {
     /// - `cx`: The application context
     fn persist_and_quit_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_close_after_state_save(CloseScope::Application, window, cx) {
-            cx.quit();
+            // Defer quitting until the enclosing window and Fulgur entity
+            // update leases are released so `on_app_quit` handlers cannot
+            // double-borrow this window or entity.
+            cx.defer(|cx| cx.quit());
         }
     }
 

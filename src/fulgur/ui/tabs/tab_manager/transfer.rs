@@ -33,21 +33,28 @@ impl Fulgur {
             original_content_len: editor.original_content_len,
             saved_baseline_known: editor.saved_baseline_known,
             restore_cursor: editor.restore_cursor,
-            remote_version: editor.remote_version,
             encoding: editor.encoding.clone(),
+            line_ending: editor.line_ending,
+            saved_line_ending: editor.saved_line_ending,
             lossy_decode: editor.lossy_decode,
             language: editor.language,
             show_markdown_toolbar: editor.show_markdown_toolbar,
             show_markdown_preview: editor.show_markdown_preview,
             file_size_bytes: editor.file_size_bytes,
             file_last_modified: editor.file_last_modified,
+            file_missing: editor.file_missing,
+            remote_baseline: editor.remote_baseline.clone(),
             cursor_position: content_state.cursor_position(),
             csv_view_mode: editor.csv_view_mode,
             csv_delimiter: editor.csv_delimiter,
             color_tag: editor.color_tag,
             log_view: editor.log_view,
             read_only: editor.read_only,
-            awaiting_remote_content: editor.awaiting_remote_content,
+            awaiting_content: editor.awaiting_content,
+            search: editor
+                .search_bar
+                .as_ref()
+                .map(|tab_bar| tab_bar.bar.read(cx).snapshot(cx)),
         })
     }
 
@@ -55,14 +62,16 @@ impl Fulgur {
     ///
     /// Called from the render loop when `pending_tab_transfer` is set. Creates
     /// the `EditorTab`, starts file-watching if applicable, activates the new
-    /// tab through `activate_tab`, then persists state.
+    /// tab through `activate_tab`, restores its search bar without moving the
+    /// caret, then persists state.
     ///
     /// ### Arguments
     /// - `window`: The target window context
     /// - `cx`: The application context
     pub fn handle_pending_tab_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(data) = self.pending_tab_transfer.take() {
+        if let Some(mut data) = self.pending_tab_transfer.take() {
             let id = self.allocate_tab_id();
+            let search = data.search.take();
             let local_path = data.location.local_path().cloned();
             let cursor_position = data.cursor_position;
             let tab =
@@ -74,6 +83,11 @@ impl Fulgur {
             }
             // Also turns tailing on for a log view tab, through `resume_log_view`.
             self.activate_tab(id, window, cx);
+            if let Some(snapshot) = search
+                && let Some(bar) = self.ensure_search_bar(id, window, cx)
+            {
+                bar.update(cx, |bar, cx| bar.restore(snapshot, window, cx));
+            }
             self.save_state_async(cx, window);
         }
     }

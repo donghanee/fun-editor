@@ -22,9 +22,9 @@ pub enum TabColorStyle {
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Debug)]
 pub enum TitleBarStyle {
     /// A dedicated title bar row above a separate tab bar row.
-    #[default]
     Classic,
     /// A single row holding the window controls, the window badge and the tab bar.
+    #[default]
     Unified,
 }
 
@@ -53,6 +53,8 @@ pub struct AppSettings {
     /// Whether background events also post to the operating system's notification center.
     #[serde(default = "default_system_notifications")]
     pub system_notifications: bool,
+    /// Contact the release repository on startup and while the app remains open.
+    pub automatic_update_checks: bool,
 }
 
 /// Default value for `debug_mode` setting
@@ -120,8 +122,9 @@ impl AppSettings {
             debug_mode: false,
             tab_color_style: TabColorStyle::TextColor,
             persist_unsaved_buffers: default_persist_unsaved_buffers(),
-            title_bar_style: TitleBarStyle::Classic,
+            title_bar_style: TitleBarStyle::default(),
             system_notifications: default_system_notifications(),
+            automatic_update_checks: true,
         }
     }
 

@@ -2,25 +2,29 @@
 use super::widgets::SyncButtonState;
 use crate::fulgur::{
     Fulgur,
+    files::line_ending::LineEnding,
     languages::supported_languages::{SupportedLanguage, pretty_name},
     settings::{MarkdownPreviewMode, ServerProfile},
+    shared_state::SharedAppState,
     sync::synchronization::SynchronizationStatus,
     tab::Tab,
     ui::components_utils::{EMPTY, UTF_8},
 };
 use gpui_kit::component::input::Position;
-use gpui_kit::{App, Context, EventEmitter, SharedString, WeakEntity, Window};
+use gpui_kit::{App, Context, EventEmitter, SharedString, Subscription, WeakEntity, Window};
 use std::time::{Duration, Instant};
 
 /// Delay before showing the connecting spinner (to avoid flickering on fast connections)
 const CONNECTING_SPINNER_DELAY: Duration = Duration::from_millis(500);
 
 /// Status bar text of a tab still waiting for its remote file's content
-const REMOTE_NOT_LOADED_LABEL: &str = "Not loaded";
+const NOT_LOADED_LABEL: &str = "Not loaded";
 
 /// The status bar at the bottom of the window, rendered as its own entity
 pub(crate) struct StatusBar {
     pub(super) fulgur: WeakEntity<Fulgur>,
+    /// Redraws this bar when the shared state changes, such as when an update is found.
+    shared_state_observation: Option<Subscription>,
 }
 
 /// Typed events emitted by the status bar toward the owning `Fulgur` window
@@ -37,6 +41,7 @@ pub(crate) enum StatusBarEvent {
     OpenShareSheet,
     ToggleColorPicker,
     ToggleSoftWrap,
+    ToggleLineEnding,
 }
 
 impl EventEmitter<StatusBarEvent> for StatusBar {}
@@ -46,8 +51,10 @@ pub(super) struct StatusBarLabels {
     pub(super) line_col: String,
     pub(super) language_label: SharedString,
     pub(super) encoding_label: String,
+    /// The active editor tab's line-ending style, `None` without an editor tab.
+    pub(super) line_ending: Option<LineEnding>,
     /// Explains why the buffer refuses edits and saves until its remote file loads.
-    pub(super) remote_not_loaded_label: Option<String>,
+    pub(super) not_loaded_label: Option<String>,
 }
 
 impl StatusBar {
@@ -59,7 +66,24 @@ impl StatusBar {
     /// ### Returns
     /// - `StatusBar`: The new status bar view
     pub(crate) fn new(fulgur: WeakEntity<Fulgur>) -> Self {
-        Self { fulgur }
+        Self {
+            fulgur,
+            shared_state_observation: None,
+        }
+    }
+
+    /// Start redrawing this bar whenever the shared state changes
+    ///
+    /// The bar of every window observes the state itself, so an update found while
+    /// another window is focused appears here without waiting for this window to redraw.
+    ///
+    /// ### Arguments
+    /// - `cx`: The status bar context
+    pub(super) fn observe_shared_state(&mut self, cx: &mut Context<Self>) {
+        if self.shared_state_observation.is_none() {
+            self.shared_state_observation =
+                Some(cx.observe_global::<SharedAppState>(|_, cx| cx.notify()));
+        }
     }
 
     /// Compute the status bar label strings from the active tab's cursor, language, and encoding
@@ -69,7 +93,8 @@ impl StatusBar {
     /// - `cx`: The application context
     ///
     /// ### Returns
-    /// - `StatusBarLabels`: The line/column, language, encoding, and remote loading labels
+    /// - `StatusBarLabels`: The line/column, language, encoding, line-ending, and
+    ///   remote loading labels
     pub(super) fn compute_labels(active_tab: Option<&Tab>, cx: &App) -> StatusBarLabels {
         let (cursor_pos, language, encoding) = match active_tab {
             Some(tab) => {
@@ -96,10 +121,13 @@ impl StatusBar {
             Some(_) => encoding,
             None => UTF_8.to_string(),
         };
-        let remote_not_loaded_label = active_tab
+        let not_loaded_label = active_tab
             .and_then(Tab::as_editor)
-            .filter(|editor_tab| editor_tab.awaiting_remote_content)
-            .map(|_| REMOTE_NOT_LOADED_LABEL.to_string());
+            .filter(|editor_tab| editor_tab.awaiting_content)
+            .map(|_| NOT_LOADED_LABEL.to_string());
+        let line_ending = active_tab
+            .and_then(Tab::as_editor)
+            .map(|editor_tab| editor_tab.line_ending);
 
         StatusBarLabels {
             line_col: format!(
@@ -109,7 +137,8 @@ impl StatusBar {
             ),
             language_label,
             encoding_label,
-            remote_not_loaded_label,
+            line_ending,
+            not_loaded_label,
         }
     }
 
@@ -130,7 +159,7 @@ impl StatusBar {
         cx: &App,
     ) -> (SyncButtonState, bool) {
         let shared = Fulgur::shared_state(cx);
-        let sync_states = shared.sync_states.read();
+        let sync_states = shared.sync_states.borrow();
 
         let mut any_connected = false;
         let mut any_connecting = false;
@@ -180,7 +209,7 @@ impl StatusBar {
         cx: &App,
     ) -> Vec<(String, String)> {
         let shared = Fulgur::shared_state(cx);
-        let sync_states = shared.sync_states.read();
+        let sync_states = shared.sync_states.borrow();
 
         profiles
             .iter()
@@ -233,12 +262,10 @@ impl Fulgur {
                 }
             }
             StatusBarEvent::ToggleMarkdownToolbar => {
-                self.update_active_editor_tab(cx, |active_editor_tab, cx| {
-                    active_editor_tab.show_markdown_toolbar =
-                        !active_editor_tab.show_markdown_toolbar;
-                    cx.notify();
-                });
-                cx.notify();
+                let shown = self
+                    .get_active_editor_tab(cx)
+                    .is_some_and(|editor_tab| editor_tab.show_markdown_toolbar);
+                self.set_markdown_toolbar_shown(!shown, cx);
             }
             StatusBarEvent::ToggleCsvView => self.toggle_csv_view_mode(window, cx),
             StatusBarEvent::ToggleLogView => self.toggle_log_view(window, cx),
@@ -246,6 +273,35 @@ impl Fulgur {
             StatusBarEvent::OpenShareSheet => self.open_share_file_sheet(window, cx),
             StatusBarEvent::ToggleColorPicker => self.toggle_color_picker(window, cx),
             StatusBarEvent::ToggleSoftWrap => self.toggle_soft_wrap(cx),
+            StatusBarEvent::ToggleLineEnding => {
+                if let Some(current) = self.get_active_editor_tab(cx).map(|tab| tab.line_ending) {
+                    self.convert_active_line_endings(current.toggled(), window, cx);
+                }
+            }
+        }
+    }
+
+    /// Convert the active editor tab's line endings, as a user edit.
+    ///
+    /// ### Arguments
+    /// - `target`: The style to convert to
+    /// - `window`: The window context
+    /// - `cx`: The application context
+    pub(crate) fn convert_active_line_endings(
+        &mut self,
+        target: LineEnding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let converted = self.update_active_editor_tab(cx, |editor_tab, cx| {
+            let converted = editor_tab.convert_line_endings(target, window, cx);
+            cx.notify();
+            converted
+        });
+        if converted == Some(true) {
+            // A style switch alone emits no `InputEvent::Change`.
+            crate::fulgur::state::schedule_session_autosave(cx);
+            cx.notify();
         }
     }
 }
@@ -259,17 +315,16 @@ mod tests {
         settings::{ServerProfile, Settings},
         shared_state::SharedAppState,
         sync::synchronization::SynchronizationStatus,
-        ui::components_utils::UTF_8,
+        ui::{components_utils::UTF_8, tabs::editor_tab::extract_line_number},
         window_manager::WindowManager,
     };
     use gpui_kit::component::input::Position;
     use gpui_kit::{
-        AppContext, Context, Entity, IntoElement, Render, TestAppContext, VisualTestContext,
-        Window, WindowOptions, div,
+        AppContext, Context, Entity, IntoElement, Render, SharedString, TestAppContext,
+        VisualTestContext, Window, WindowOptions, div,
     };
     use parking_lot::Mutex;
     use std::{
-        cell::RefCell,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -282,7 +337,7 @@ mod tests {
         }
     }
 
-    use crate::test_support::setup_fulgur;
+    use crate::test_support::{open_test_window_with, setup_fulgur};
 
     #[gpui_kit::test]
     fn soft_wrap_shortcut_and_status_button_reflow_the_same_editor(cx: &mut TestAppContext) {
@@ -382,23 +437,14 @@ mod tests {
             cx.set_global(WindowManager::new());
         });
 
-        let fulgur_slot: RefCell<Option<Entity<Fulgur>>> = RefCell::new(None);
-        let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
-                    let window_id = window.window_handle().window_id();
-                    let fulgur = Fulgur::new(window, cx, window_id, WindowInit::Empty);
-                    *fulgur_slot.borrow_mut() = Some(fulgur);
-                    cx.new(|_| EmptyView)
-                })
-            })
-            .expect("failed to open test window");
+        let (window, fulgur) = open_test_window_with(cx, WindowOptions::default(), |window, cx| {
+            let window_id = window.window_handle().window_id();
+            let fulgur = Fulgur::new(window, cx, window_id, WindowInit::Empty);
+            (cx.new(|_| EmptyView), fulgur)
+        });
 
         let visual_cx = VisualTestContext::from_window(window.into(), cx);
         visual_cx.run_until_parked();
-        let fulgur = fulgur_slot
-            .into_inner()
-            .expect("failed to capture Fulgur entity");
         (fulgur, visual_cx, profile_id)
     }
 
@@ -436,6 +482,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn test_jump_to_status_bar_position_round_trips(cx: &mut TestAppContext) {
+        let (fulgur, mut visual_cx) = setup_fulgur(cx);
+
+        visual_cx.update(|window, cx| {
+            fulgur.update(cx, |this, cx| {
+                let jump = extract_line_number(&SharedString::from("2:5"))
+                    .expect("expected a valid jump destination");
+                this.update_active_editor_tab(cx, |editor, cx| {
+                    editor.content.update(cx, |content, cx| {
+                        content.set_value("first line\nsecond line", window, cx);
+                    });
+                    editor.jump_to_line(window, cx, jump);
+                })
+                .expect("expected active editor tab");
+
+                let labels = StatusBar::compute_labels(this.active_tab(cx), cx);
+                assert_eq!(labels.line_col, "Ln 2, Col 5");
+            });
+        });
+    }
+
+    #[gpui_kit::test]
     fn test_status_bar_labels_use_defaults_without_active_tab(cx: &mut TestAppContext) {
         let (fulgur, mut visual_cx) = setup_fulgur(cx);
 
@@ -447,35 +515,33 @@ mod tests {
                 assert!(labels.language_label.is_empty());
                 assert_eq!(labels.encoding_label, UTF_8);
                 assert_eq!(labels.line_col, "Ln 1, Col 1");
-                assert!(labels.remote_not_loaded_label.is_none());
+                assert!(labels.not_loaded_label.is_none());
             });
         });
     }
 
     #[gpui_kit::test]
-    fn test_status_bar_shows_not_loaded_only_while_awaiting_remote_content(
-        cx: &mut TestAppContext,
-    ) {
+    fn test_status_bar_shows_not_loaded_only_while_awaiting_content(cx: &mut TestAppContext) {
         let (fulgur, mut visual_cx) = setup_fulgur(cx);
 
         visual_cx.update(|_window, cx| {
             fulgur.update(cx, |this, cx| {
                 let label_of_active_tab = |this: &Fulgur, cx: &Context<Fulgur>| {
-                    StatusBar::compute_labels(this.active_tab(cx), cx).remote_not_loaded_label
+                    StatusBar::compute_labels(this.active_tab(cx), cx).not_loaded_label
                 };
                 assert_eq!(label_of_active_tab(this, cx), None);
 
                 this.update_active_editor_tab(cx, |editor_tab, cx| {
-                    editor_tab.mark_awaiting_remote_content(cx);
+                    editor_tab.mark_awaiting_content(cx);
                 })
                 .expect("expected active editor tab");
                 assert_eq!(
                     label_of_active_tab(this, cx).as_deref(),
-                    Some(super::REMOTE_NOT_LOADED_LABEL)
+                    Some(super::NOT_LOADED_LABEL)
                 );
 
                 this.update_active_editor_tab(cx, |editor_tab, cx| {
-                    editor_tab.finish_awaiting_remote_content(cx);
+                    editor_tab.finish_awaiting_content(cx);
                 })
                 .expect("expected active editor tab");
                 assert_eq!(label_of_active_tab(this, cx), None);
@@ -617,21 +683,14 @@ mod tests {
             cx.set_global(WindowManager::new());
         });
 
-        let fulgur_slot: RefCell<Option<Entity<Fulgur>>> = RefCell::new(None);
-        let window = cx
-            .update(|cx| {
-                cx.open_window(WindowOptions::default(), |window, cx| {
-                    let window_id = window.window_handle().window_id();
-                    let fulgur = Fulgur::new(window, cx, window_id, WindowInit::Empty);
-                    *fulgur_slot.borrow_mut() = Some(fulgur);
-                    cx.new(|_| EmptyView)
-                })
-            })
-            .expect("failed to open test window");
+        let (window, fulgur) = open_test_window_with(cx, WindowOptions::default(), |window, cx| {
+            let window_id = window.window_handle().window_id();
+            let fulgur = Fulgur::new(window, cx, window_id, WindowInit::Empty);
+            (cx.new(|_| EmptyView), fulgur)
+        });
 
         let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
         visual_cx.run_until_parked();
-        let fulgur = fulgur_slot.into_inner().expect("failed to capture Fulgur");
 
         visual_cx.update(|_window, cx| {
             fulgur.update(cx, |this, cx| {

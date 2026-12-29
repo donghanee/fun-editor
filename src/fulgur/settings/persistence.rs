@@ -1,6 +1,9 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
-use super::{MAX_PROFILES, Settings};
-use crate::fulgur::utils::atomic_write::{atomic_write_file, backup_path_for};
+use super::{MAX_PROFILES, Settings, normalize_server_url};
+use crate::fulgur::utils::{
+    atomic_write::{atomic_write_file, backup_path_for},
+    portable::{self, PortableLayout},
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -12,6 +15,15 @@ const FONT_SIZE_MAX: f32 = 72.0;
 const TAB_SIZE_MIN: usize = 1;
 const TAB_SIZE_MAX: usize = 16;
 const MAX_RECENT_FILES_MAX: usize = 100;
+
+/// Which settings the application runs with when the settings file is unusable
+#[derive(Clone, Copy)]
+enum Replacement {
+    /// The settings restored from the backup
+    Backup,
+    /// The default settings
+    Defaults,
+}
 
 /// Settings resolved at startup, together with what the user must be told about them
 pub struct StartupSettings {
@@ -76,7 +88,7 @@ impl Settings {
     /// - `Ok(())`: The result of the operation
     /// - `Err(anyhow::Error)`: If there was an error saving the settings
     pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
-        let json = serde_json::to_string_pretty(&self)?;
+        let json = self.to_settings_json(portable::layout())?;
         if path.exists() {
             let backup = backup_path_for(path);
             if let Err(e) = fs::copy(path, &backup) {
@@ -87,7 +99,56 @@ impl Settings {
                 );
             }
         }
-        atomic_write_file(path, json.as_bytes())
+        atomic_write_file(path, json.as_bytes()).map(|_| ())
+    }
+
+    /// Serialize the settings as stored in the settings file
+    ///
+    /// ### Arguments
+    /// - `layout`: The portable layout recent files are persisted relative to, if any
+    ///
+    /// ### Errors
+    /// - Returns an error if serialization to JSON fails.
+    ///
+    /// ### Returns
+    /// - `Ok(String)`: The pretty-printed JSON
+    /// - `Err(anyhow::Error)`: The settings could not be serialized
+    pub(in crate::fulgur::settings) fn to_settings_json(
+        &self,
+        layout: Option<&PortableLayout>,
+    ) -> anyhow::Result<String> {
+        let json = match layout {
+            Some(layout) => {
+                let mut persisted = self.clone();
+                persisted.recent_files = self.recent_files.to_persisted(layout);
+                serde_json::to_string_pretty(&persisted)
+            }
+            None => serde_json::to_string_pretty(self),
+        };
+        json.map_err(|e| anyhow::anyhow!("Failed to serialize settings: {e}"))
+    }
+
+    /// Parse the content of a settings file
+    ///
+    /// ### Arguments
+    /// - `json`: The settings file content
+    /// - `layout`: The portable layout relative recent files are resolved against, if any
+    ///
+    /// ### Errors
+    /// - Returns an error if the content is not valid settings JSON.
+    ///
+    /// ### Returns
+    /// - `Ok(Settings)`: The parsed settings, not validated yet
+    /// - `Err(serde_json::Error)`: The content could not be parsed
+    pub(in crate::fulgur::settings) fn from_settings_json(
+        json: &str,
+        layout: Option<&PortableLayout>,
+    ) -> serde_json::Result<Self> {
+        let mut settings = serde_json::from_str::<Settings>(json)?;
+        if let Some(layout) = layout {
+            settings.recent_files.resolve_persisted(layout);
+        }
+        Ok(settings)
     }
 
     /// Load the settings from a specific path
@@ -155,24 +216,14 @@ impl Settings {
                     "Settings file '{}' is unusable, restored from its backup: {primary_error}",
                     path.display()
                 );
-                startup_settings_after_failure(
-                    path,
-                    settings,
-                    &primary_error,
-                    "The last backup was restored.",
-                )
+                startup_settings_after_failure(path, settings, &primary_error, Replacement::Backup)
             }
             LoadOutcome::Failed(error) => {
                 log::error!(
                     "Failed to load settings from '{}', using defaults: {error}",
                     path.display()
                 );
-                startup_settings_after_failure(
-                    path,
-                    Settings::new(),
-                    &error,
-                    "Default settings are in use.",
-                )
+                startup_settings_after_failure(path, Settings::new(), &error, Replacement::Defaults)
             }
         }
     }
@@ -223,15 +274,17 @@ impl Settings {
             sync.profiles.truncate(MAX_PROFILES);
         }
         for profile in &mut sync.profiles {
-            if let Some(ref url_str) = profile.server_url.clone()
-                && url::Url::parse(url_str).is_err()
-            {
-                log::warn!(
-                    "Invalid server_url for profile '{}', clearing: {}",
-                    profile.name,
-                    url_str
-                );
-                profile.server_url = None;
+            if let Some(url_str) = profile.server_url.take() {
+                profile.server_url = match normalize_server_url(&url_str) {
+                    Ok(normalized) => Some(normalized),
+                    Err(e) => {
+                        log::warn!(
+                            "Invalid server_url for profile '{}', clearing: {url_str} ({e})",
+                            profile.name
+                        );
+                        None
+                    }
+                };
             }
             if let Some(ref email) = profile.email.clone()
                 && !is_valid_email(email.trim())
@@ -322,7 +375,7 @@ fn read_settings_file(path: &Path) -> Result<Settings, ReadFailure> {
         io::ErrorKind::NotFound => ReadFailure::Missing,
         _ => ReadFailure::Unusable(anyhow::anyhow!("cannot read '{}': {e}", path.display())),
     })?;
-    let mut settings = serde_json::from_str::<Settings>(&json).map_err(|e| {
+    let mut settings = Settings::from_settings_json(&json, portable::layout()).map_err(|e| {
         ReadFailure::Unusable(anyhow::anyhow!("cannot parse '{}': {e}", path.display()))
     })?;
     settings.validate();
@@ -368,7 +421,7 @@ fn load_outcome(path: &Path) -> LoadOutcome {
 /// - `path`: The unusable settings file
 /// - `settings`: The settings to run with instead, from the backup or the defaults
 /// - `error`: Why the settings file could not be used
-/// - `recovery`: A sentence telling the user which settings are in use instead
+/// - `replacement`: Where `settings` came from
 ///
 /// ### Returns
 /// - `StartupSettings`: The replacement settings, flagged as not a first run, with
@@ -377,15 +430,35 @@ fn startup_settings_after_failure(
     path: &Path,
     settings: Settings,
     error: &anyhow::Error,
-    recovery: &str,
+    replacement: Replacement,
 ) -> StartupSettings {
+    let recovery = match replacement {
+        Replacement::Backup => "The last backup was restored.",
+        Replacement::Defaults => "Default settings are in use.",
+    };
     let preservation = match move_unusable_file_aside(path) {
         Ok(kept_at) => {
             log::warn!(
                 "Moved the unusable settings file to '{}'",
                 kept_at.display()
             );
-            format!("The unusable file was kept as '{}'.", kept_at.display())
+            let kept = format!("The unusable file was kept as '{}'.", kept_at.display());
+            match replacement {
+                Replacement::Backup => match settings.save_to_path(path) {
+                    Ok(()) => kept,
+                    Err(e) => {
+                        log::error!(
+                            "Failed to write the restored settings back to '{}': {e}",
+                            path.display()
+                        );
+                        format!(
+                            "{kept} The restored settings could not be saved ({e}), so change \
+                             a setting before quitting to keep them."
+                        )
+                    }
+                },
+                Replacement::Defaults => kept,
+            }
         }
         Err(e) => {
             log::error!(

@@ -1,4 +1,7 @@
+// Modified for Fun Editor. Original Fulgur license and notices apply.
 //! UI regressions for SSH shell tabs, driven by an in-memory PTY fixture.
+mod scrollback;
+
 use super::{DEFAULT_COLS, DEFAULT_ROWS, ShellState, ShellTab, ShellView};
 use crate::fulgur::{
     Fulgur,
@@ -263,7 +266,10 @@ fn selection_respects_wraps_scrollback_and_completed_shells(cx: &mut TestAppCont
             shell.select_visible(cx);
             assert_eq!(shell.selected_text(), Some("1234567\nabc"));
             shell.scroll_lines(-1, cx);
-            assert!(shell.selected_text().is_none());
+            assert_eq!(shell.selected_text(), Some("1234567\nabc"));
+            assert_eq!(shell.selection_columns(0), Some(0..5));
+            assert_eq!(shell.selection_columns(1), Some(0..3));
+            assert!(shell.selection_columns(2).is_none());
             shell.begin_selection(1, 0, cx);
             shell.extend_selection(1, 3, cx);
             shell.end_selection();

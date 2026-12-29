@@ -1,6 +1,7 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 use super::{
     state::{StatusBar, StatusBarEvent},
+    update_button::{UpdateButtonModel, is_compact_width, status_bar_update_button},
     widgets::{
         SyncButtonStyle, status_bar_button_factory, status_bar_right_item_factory,
         status_bar_sync_button, status_bar_toggle_button_factory,
@@ -11,29 +12,42 @@ use crate::fulgur::{
     languages::supported_languages::SupportedLanguage,
     settings::MarkdownPreviewMode,
     tab::Tab,
-    ui::{icons::CustomIcon, log_view::log_toggle_available, tabs::editor_tab::CsvViewMode},
+    ui::{
+        icons::CustomIcon,
+        log_view::log_toggle_available,
+        tabs::editor_tab::{CsvViewMode, EditorTab},
+    },
 };
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render,
-    Role, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Render, Role, Stateful, StatefulInteractiveElement, Styled, TestSupportExt,
+    Window, div, prelude::FluentBuilder,
 };
 
 impl Render for StatusBar {
     /// Render the status bar from the owning window's current state
     ///
     /// ### Arguments
-    /// - `_window`: The window to render the status bar in
+    /// - `window`: The window to render the status bar in
     /// - `cx`: The application context
     ///
     /// ### Returns
     /// - `impl IntoElement`: The rendered status bar element
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_shared_state(cx);
+        let update_button = UpdateButtonModel::from_shared_state(cx).map(|model| {
+            status_bar_update_button(model, is_compact_width(window.viewport_size().width), cx)
+        });
         let Some(fulgur_entity) = self.fulgur.upgrade() else {
             return div().into_any_element();
         };
         let fulgur = fulgur_entity.read(cx);
         let active_tab = fulgur.active_tab(cx);
+        // Tabs without a text buffer get the bar only to announce an update.
+        if !matches!(active_tab, Some(Tab::Editor(_) | Tab::Shell(_))) {
+            return render_update_only_bar(update_button, cx);
+        }
         let active_editor_tab = active_tab.and_then(Tab::as_editor);
         let labels = StatusBar::compute_labels(active_tab, cx);
         // A shell has no language, encoding or cursor line to report.
@@ -70,7 +84,10 @@ impl Render for StatusBar {
             }),
         );
         let (preview_button, toolbar_button) = match active_editor_tab {
-            None => (div().id("status-preview"), div().id("status-toolbar")),
+            None => (
+                div().id("status-preview").test_support(),
+                div().id("status-toolbar").test_support(),
+            ),
             Some(active_editor_tab) => {
                 let editor_id = active_editor_tab.id;
                 let preview_active = match fulgur
@@ -223,6 +240,36 @@ impl Render for StatusBar {
                 .build(window, cx)
             })
         });
+        let blocks_user_edits = active_editor_tab.is_some_and(EditorTab::blocks_user_edits);
+        let line_ending_item = labels.line_ending.map(|line_ending| {
+            if blocks_user_edits {
+                return status_bar_right_item_factory(
+                    line_ending.label().to_string(),
+                    cx.theme().border,
+                )
+                .into_any_element();
+            }
+            let target = line_ending.toggled().label();
+            let convert_label = crate::fulgur::i18n::format(
+                format_args!("Convert line endings to {target}"),
+                format_args!("줄 끝을 {target}(으)로 변환"),
+            );
+            status_bar_button_factory(
+                "status-line-ending",
+                line_ending.label(),
+                cx.theme().border,
+                cx.theme().muted,
+            )
+            .aria_label(convert_label.clone())
+            .tooltip(move |window, cx| Tooltip::new(convert_label.clone()).build(window, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _event: &MouseDownEvent, _window, cx| {
+                    cx.emit(StatusBarEvent::ToggleLineEnding);
+                }),
+            )
+            .into_any_element()
+        });
         let color_picker_active = fulgur.color_picker_bar.read(cx).is_visible();
         let color_button = status_bar_toggle_button_factory(
             "status-color-picker",
@@ -254,14 +301,7 @@ impl Render for StatusBar {
                 cx.emit(StatusBarEvent::ToggleSoftWrap);
             }),
         );
-        h_flex()
-            .justify_between()
-            .bg(cx.theme().tab_bar)
-            .py_0()
-            .my_0()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .text_color(cx.theme().foreground)
+        status_bar_container(cx)
             .child(
                 div()
                     .flex()
@@ -274,6 +314,8 @@ impl Render for StatusBar {
                             .is_synchronization_activated,
                         |this| this.child(sync_button),
                     )
+                    // App-wide notices come first so narrow windows clip document controls instead.
+                    .children(update_button)
                     .when(!is_large_file && !is_shell, |this| {
                         this.child(language_button)
                     })
@@ -291,7 +333,7 @@ impl Render for StatusBar {
                 div()
                     .flex()
                     .justify_end()
-                    .when_some(labels.remote_not_loaded_label, |this, label| {
+                    .when_some(labels.not_loaded_label, |this, label| {
                         this.child(status_bar_right_item_factory(label, cx.theme().border))
                     })
                     .when(is_read_only, |this| {
@@ -309,22 +351,64 @@ impl Render for StatusBar {
                         )
                     })
                     .when(!is_shell, |this| {
-                        this.child(color_button).child(jump_to_line_button).child(
-                            status_bar_button_factory(
-                                "status-encoding",
-                                labels.encoding_label,
-                                cx.theme().border,
-                                cx.theme().muted,
+                        this.child(color_button)
+                            .child(jump_to_line_button)
+                            .child(
+                                status_bar_button_factory(
+                                    "status-encoding",
+                                    labels.encoding_label,
+                                    cx.theme().border,
+                                    cx.theme().muted,
+                                )
+                                .aria_label(tr("File encoding", "파일 인코딩"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| {
+                                        cx.emit(StatusBarEvent::SelectEncoding);
+                                    }),
+                                ),
                             )
-                            .aria_label(tr("File encoding", "파일 인코딩"))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.emit(StatusBarEvent::SelectEncoding)),
-                            ),
-                        )
+                            .children(line_ending_item)
                     }),
             )
             .into_any_element()
+    }
+}
+
+/// The bar background, border and text color shared by every status bar layout
+///
+/// ### Arguments
+/// - `cx`: The application context
+///
+/// ### Returns
+/// - `Div`: An empty status bar row
+fn status_bar_container(cx: &App) -> Div {
+    h_flex()
+        // Keep focus where it was: without this, the focusable window root claims every click
+        .on_any_mouse_down(|_event, window, _cx| window.prevent_default())
+        .justify_between()
+        .bg(cx.theme().tab_bar)
+        .py_0()
+        .my_0()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .text_color(cx.theme().foreground)
+}
+
+/// Render the bar of a tab without editing controls, which only announces an update
+///
+/// ### Arguments
+/// - `update_button`: The update button, when an update is available
+/// - `cx`: The application context
+///
+/// ### Returns
+/// - `AnyElement`: The bar with only the update button, or nothing without an update
+fn render_update_only_bar(update_button: Option<Stateful<Div>>, cx: &App) -> AnyElement {
+    match update_button {
+        Some(update_button) => status_bar_container(cx)
+            .child(div().flex().justify_start().child(update_button))
+            .into_any_element(),
+        None => div().into_any_element(),
     }
 }
 

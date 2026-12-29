@@ -1,3 +1,4 @@
+// Modified for Fun Editor. Original Fulgur license and notices apply.
 //! Interactive shell tab: a VT100 screen fed by one SSH or local PTY.
 mod keys;
 mod mouse_reporting;
@@ -408,7 +409,10 @@ impl ShellView {
     /// ### Returns
     /// - `bool`: Whether the session is still running
     fn apply(&mut self, batch: Vec<ShellEvent>, cx: &mut Context<Self>) -> bool {
-        let alternate = self.parser.screen().alternate_screen();
+        let output = self
+            .selection
+            .as_ref()
+            .map(|selection| selection.before_output(self.parser.screen_mut()));
         for event in batch {
             if self.state != ShellState::Running {
                 break;
@@ -430,9 +434,9 @@ impl ShellView {
         }
         // A prompt update on another row leaves the selection intact. A redraw
         // that replaces the selected text must not silently change what Copy takes.
-        if self.selection.as_ref().is_some_and(|s| {
-            alternate != self.parser.screen().alternate_screen() || !s.matches(self.parser.screen())
-        }) {
+        if let (Some(selection), Some(output)) = (&mut self.selection, output)
+            && !selection.after_output(self.parser.screen_mut(), output)
+        {
             self.selection = None;
         }
         cx.notify();
@@ -498,6 +502,10 @@ impl ShellView {
                 self.copy_selection(cx);
                 true
             }
+            KeyInput::SelectAll => {
+                self.select_all(cx);
+                true
+            }
             KeyInput::Bytes(bytes) => {
                 self.send(bytes);
                 cx.notify();
@@ -532,28 +540,19 @@ impl ShellView {
     /// ### Returns
     /// - `bool`: Whether the size changed
     fn resize_to(&mut self, rows: u16, cols: u16) -> bool {
-        if rows == 0 || cols == 0 || self.size() == (rows, cols) {
+        if rows == 0 || cols == 0 {
+            return false;
+        }
+        // During a split resize the grid may briefly fit only one cell.
+        // vt100 needs a previous row to wrap and two cells for a wide glyph.
+        let (rows, cols) = (rows.max(2), cols.max(2));
+        if self.size() == (rows, cols) {
             return false;
         }
         self.parser.screen_mut().set_size(rows, cols);
         self.selection = None;
         self.input.resize(rows, cols);
         true
-    }
-
-    /// Scroll the history; positive values move back in time.
-    fn scroll_lines(&mut self, lines: i32, cx: &mut Context<Self>) {
-        let screen = self.parser.screen_mut();
-        if screen.alternate_screen() || lines == 0 {
-            return;
-        }
-        let current = screen.scrollback();
-        let target = current.saturating_add_signed(lines as isize);
-        screen.set_scrollback(target);
-        if current != screen.scrollback() {
-            self.selection = None;
-        }
-        cx.notify();
     }
 }
 

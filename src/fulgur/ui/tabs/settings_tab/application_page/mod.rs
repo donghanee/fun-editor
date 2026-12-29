@@ -5,12 +5,14 @@ use gpui_kit::{App, Entity};
 
 mod file_colors;
 mod general;
+mod portable;
 mod profile_status;
 mod profiles_table;
 mod remote;
 mod sync_controls;
 
 use general::{render_tab_color_style_select, render_title_bar_style_select};
+use portable::portable_mode_item;
 use profiles_table::render_profiles_table;
 use remote::remote_history_item;
 use sync_controls::{render_add_server_button, render_master_switch, render_sync_error_banner};
@@ -25,7 +27,7 @@ use sync_controls::{render_add_server_button, render_master_switch, render_sync_
 pub fn create_application_page(entity: &Entity<Fulgur>) -> SettingPage {
     let default_app_settings = AppSettings::new();
 
-    let general_items = vec![
+    let mut general_items = vec![
                 SettingItem::new(
                     crate::fulgur::i18n::text("Confirm Exit"),
                     SettingField::switch(
@@ -105,6 +107,32 @@ pub fn create_application_page(entity: &Entity<Fulgur>) -> SettingPage {
                     crate::fulgur::i18n::text("Also show background events, such as sync and received files, in the system notification center."),
                 ),
                 SettingItem::new(
+                    crate::fulgur::i18n::text("Automatically check for updates"),
+                    SettingField::switch(
+                        {
+                            let entity = entity.clone();
+                            move |cx: &App| {
+                                entity.read(cx).settings.app_settings.automatic_update_checks
+                            }
+                        },
+                        {
+                            let entity = entity.clone();
+                            move |val: bool, cx: &mut App| {
+                                entity.update(cx, |this, cx| {
+                                    this.settings.app_settings.automatic_update_checks = val;
+                                    if let Err(e) = this.update_and_propagate_settings(cx) {
+                                        log::error!("Failed to save settings: {e}");
+                                    }
+                                });
+                            }
+                        },
+                    )
+                    .default_value(default_app_settings.automatic_update_checks),
+                )
+                .description(
+                    crate::fulgur::i18n::text("Check GitHub for new releases at startup and once a day. Downloads start only when you click."),
+                ),
+                SettingItem::new(
                     crate::fulgur::i18n::text("Debug mode"),
                     SettingField::switch(
                         {
@@ -149,6 +177,7 @@ pub fn create_application_page(entity: &Entity<Fulgur>) -> SettingPage {
                     crate::fulgur::i18n::text("Keep a separate title bar above the tab bar, or merge the tabs into the title bar."),
                 ),
     ];
+    general_items.extend(portable_mode_item());
 
     SettingPage::new(crate::fulgur::i18n::text("Application"))
         .default_open(true)

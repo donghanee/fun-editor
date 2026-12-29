@@ -1,5 +1,18 @@
 use std::fmt;
 
+/// Tell whether an HTTP status means the server refused the credentials
+///
+/// ### Arguments
+/// - `status`: The HTTP status code of the response
+///
+/// ### Returns
+/// - `true`: The status is 401 or 403
+/// - `false`: Any other status
+#[must_use]
+pub fn is_authentication_rejection(status: u16) -> bool {
+    status == 401 || status == 403
+}
+
 /// Handle ureq errors and convert them to `SynchronizationError` with appropriate logging
 ///
 /// ### Arguments
@@ -13,7 +26,7 @@ pub fn handle_ureq_error(error: ureq::Error, context: &str) -> SynchronizationEr
     match error {
         ureq::Error::StatusCode(code) => {
             log::error!("{context}: HTTP status {code}");
-            if code == 401 || code == 403 {
+            if is_authentication_rejection(code) {
                 SynchronizationError::AuthenticationFailed
             } else if code == 400 {
                 SynchronizationError::BadRequest
@@ -29,11 +42,14 @@ pub fn handle_ureq_error(error: ureq::Error, context: &str) -> SynchronizationEr
         ureq::Error::Io(io_error) => {
             log::error!("{context} (IO): {io_error}");
             match io_error.kind() {
-                std::io::ErrorKind::ConnectionRefused => SynchronizationError::ConnectionFailed,
                 std::io::ErrorKind::TimedOut => SynchronizationError::Timeout(io_error.to_string()),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
-                    SynchronizationError::ConnectionFailed
-                }
+                std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::NetworkDown
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NotConnected => SynchronizationError::ConnectionFailed,
                 std::io::ErrorKind::AddrNotAvailable => SynchronizationError::HostNotFound,
                 _ => SynchronizationError::Other(io_error.to_string()),
             }
@@ -57,7 +73,7 @@ pub fn handle_ureq_error(error: ureq::Error, context: &str) -> SynchronizationEr
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SynchronizationError {
     AuthenticationFailed,
     BadRequest,
@@ -65,6 +81,7 @@ pub enum SynchronizationError {
     ConnectionFailed,
     ContentMissing,
     ContentTooLarge { file_size: usize, max_size: usize },
+    ContentTooCompressible { file_size: usize, max_size: usize },
     DeviceIdsMissing,
     DeviceKeyMissing,
     EmailMissing,
@@ -73,6 +90,7 @@ pub enum SynchronizationError {
     HostNotFound,
     InvalidPublicKey(String),
     InvalidResponse(String),
+    KeychainUnavailable(String),
     MissingEncryptionKey,
     MissingPublicKey(String),
     MissingExpirationDate,
@@ -105,6 +123,15 @@ impl fmt::Display for SynchronizationError {
                 file_size / 1024,
                 max_size / 1024
             ),
+            SynchronizationError::ContentTooCompressible {
+                file_size,
+                max_size,
+            } => write!(
+                f,
+                "File is too repetitive to share ({} KB): it compresses so well that receivers only accept {} KB of it",
+                file_size / 1024,
+                max_size / 1024
+            ),
             SynchronizationError::DeviceIdsMissing => write!(f, "Device IDs are missing"),
             SynchronizationError::DeviceKeyMissing => write!(f, "Key is missing"),
             SynchronizationError::EmailMissing => write!(f, "Email is missing"),
@@ -116,6 +143,9 @@ impl fmt::Display for SynchronizationError {
             }
             SynchronizationError::InvalidResponse(e) | SynchronizationError::Other(e) => {
                 write!(f, "{e}")
+            }
+            SynchronizationError::KeychainUnavailable(e) => {
+                write!(f, "Cannot read the device key from the keychain: {e}")
             }
             SynchronizationError::MissingEncryptionKey => write!(f, "Missing encryption key"),
             SynchronizationError::MissingExpirationDate => write!(f, "Missing expiration date"),
@@ -136,6 +166,56 @@ impl fmt::Display for SynchronizationError {
             SynchronizationError::Timeout(timeout) => write!(f, "Timeout: {timeout}"),
         }
     }
+}
+
+impl SynchronizationError {
+    /// Tell whether the same request is worth retrying later unchanged.
+    ///
+    /// ### Returns
+    /// - `true`: The failure is transient; retry with backoff.
+    /// - `false`: The failure is permanent until the user changes something.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            SynchronizationError::AuthenticationFailed
+            | SynchronizationError::BadRequest
+            | SynchronizationError::CompressionFailed
+            | SynchronizationError::ContentMissing
+            | SynchronizationError::ContentTooLarge { .. }
+            | SynchronizationError::ContentTooCompressible { .. }
+            | SynchronizationError::DeviceIdsMissing
+            | SynchronizationError::DeviceKeyMissing
+            | SynchronizationError::EmailMissing
+            | SynchronizationError::EncryptionFailed
+            | SynchronizationError::FileNameMissing
+            | SynchronizationError::InvalidPublicKey(_)
+            | SynchronizationError::InvalidResponse(_)
+            | SynchronizationError::MissingEncryptionKey
+            | SynchronizationError::MissingPublicKey(_)
+            | SynchronizationError::MissingExpirationDate
+            | SynchronizationError::ServerTooOld { .. }
+            | SynchronizationError::ServerUrlMissing
+            | SynchronizationError::ShareTooLarge { .. } => false,
+            SynchronizationError::ServerError(code) => !is_permanent_client_error(*code),
+            SynchronizationError::ConnectionFailed
+            | SynchronizationError::HostNotFound
+            | SynchronizationError::KeychainUnavailable(_)
+            | SynchronizationError::Other(_)
+            | SynchronizationError::Timeout(_) => true,
+        }
+    }
+}
+
+/// Tell whether an HTTP status is a client error that a retry cannot fix
+///
+/// ### Arguments
+/// - `status`: The HTTP status code of the response
+///
+/// ### Returns
+/// - `true`: The status is a 4xx other than 408 (Request Timeout) and 429 (Too Many Requests)
+/// - `false`: Any other status
+fn is_permanent_client_error(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,15 +265,6 @@ impl SynchronizationStatus {
             | SynchronizationStatus::Other
             | SynchronizationStatus::NotActivated => false,
         }
-    }
-
-    /// Check if the synchronization status is connecting
-    ///
-    /// ### Returns
-    /// - `true` if the synchronization status is connecting, `false` otherwise
-    #[must_use]
-    pub fn is_connecting(&self) -> bool {
-        matches!(self, SynchronizationStatus::Connecting)
     }
 
     /// Return a short human-readable label for display in tooltips and status pills.

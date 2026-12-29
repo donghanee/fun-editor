@@ -1,5 +1,6 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 use super::{restore_and_snapshot, tab_states_with};
+use crate::fulgur::state::SnapshotKind;
 use crate::fulgur::{
     editor_tab::TabLocation,
     languages::supported_languages::SupportedLanguage,
@@ -32,7 +33,7 @@ fn active_index_ignores_tabs_omitted_from_snapshot(cx: &mut TestAppContext) {
                     });
             });
 
-            this.build_window_state_without_bounds(cx)
+            this.build_window_state_without_bounds(cx, SnapshotKind::Blocking)
         })
     });
 
@@ -61,6 +62,7 @@ fn restore_keeps_active_tab_identity_when_an_earlier_tab_is_skipped(cx: &mut Tes
                     share: None,
                     encoding: None,
                     lossy_decode: false,
+                    line_ending: None,
                 },
                 TabState {
                     cursor: gpui_kit::component::input::Position::default(),
@@ -76,6 +78,7 @@ fn restore_keeps_active_tab_identity_when_an_earlier_tab_is_skipped(cx: &mut Tes
                     share: None,
                     encoding: None,
                     lossy_decode: false,
+                    line_ending: None,
                 },
                 TabState {
                     cursor: gpui_kit::component::input::Position::default(),
@@ -91,6 +94,7 @@ fn restore_keeps_active_tab_identity_when_an_earlier_tab_is_skipped(cx: &mut Tes
                     share: None,
                     encoding: None,
                     lossy_decode: false,
+                    line_ending: None,
                 },
             ],
             active_tab_index: Some(1),
@@ -134,7 +138,7 @@ fn active_index_maps_preview_tab_to_its_source(cx: &mut TestAppContext) {
             });
             this.open_markdown_preview_tab(window, cx);
             assert!(matches!(this.active_tab(cx), Some(Tab::MarkdownPreview(_))));
-            this.build_window_state_without_bounds(cx)
+            this.build_window_state_without_bounds(cx, SnapshotKind::Blocking)
         })
     });
     assert_eq!(snapshot.tabs.len(), 1, "preview tabs must not be persisted");
@@ -148,7 +152,7 @@ fn active_index_is_none_when_settings_tab_is_active(cx: &mut TestAppContext) {
     let snapshot = visual_cx.update(|window, cx| {
         fulgur.update(cx, |this, cx| {
             this.open_settings(window, cx);
-            this.build_window_state_without_bounds(cx)
+            this.build_window_state_without_bounds(cx, SnapshotKind::Blocking)
         })
     });
     assert_eq!(snapshot.tabs.len(), 1);

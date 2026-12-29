@@ -1,6 +1,7 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 use super::form_state::ProfileFormState;
 use crate::fulgur::Fulgur;
+use crate::fulgur::settings::{InvalidServerUrl, normalize_server_url};
 use gpui_kit::{App, Entity, SharedString};
 
 /// Validate a server URL string from the form.
@@ -9,14 +10,32 @@ use gpui_kit::{App, Entity, SharedString};
 /// - `value`: The form value (already trimmed by the caller).
 ///
 /// ### Returns
-/// - `Ok(())`: The URL is empty (allowed) or parses successfully.
+/// - `Ok(())`: The URL is empty (allowed) or is an `http`/`https` URL usable as a server base.
 /// - `Err(SharedString)`: A user-facing error message describing the failure.
 pub(super) fn validate_url(value: &str) -> Result<(), SharedString> {
     if value.is_empty() {
         return Ok(());
     }
-    url::Url::parse(value).map(|_| ()).map_err(|_| {
-        SharedString::from(crate::fulgur::i18n::text("Server URL is not a valid URL."))
+    normalize_server_url(value)
+        .map(|_| ())
+        .map_err(|e| SharedString::from(invalid_server_url_message(&e)))
+}
+
+/// Translate why a server URL was rejected into the current UI language.
+///
+/// ### Arguments
+/// - `error`: The reason returned by `normalize_server_url`.
+///
+/// ### Returns
+/// - `&'static str`: The user-facing message in the system language.
+fn invalid_server_url_message(error: &InvalidServerUrl) -> &'static str {
+    crate::fulgur::i18n::text(match error {
+        InvalidServerUrl::Malformed => "Server URL is not a valid URL.",
+        InvalidServerUrl::UnsupportedScheme => "Server URL must start with http:// or https://.",
+        InvalidServerUrl::MissingHost => "Server URL must include a host name.",
+        InvalidServerUrl::QueryOrFragment => {
+            "Server URL cannot contain a query (?) or a fragment (#)."
+        }
     })
 }
 
@@ -120,6 +139,20 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_url_rejects_a_host_parsed_as_scheme() {
+        assert_eq!(
+            validate_url("example.com:3000").map_err(|message| message.to_string()),
+            Err("Server URL must start with http:// or https://.".to_string())
+        );
+    }
+
+    #[test]
+    fn test_validate_url_rejects_file_and_ftp_schemes() {
+        assert!(validate_url("file:///etc/passwd").is_err());
+        assert!(validate_url("ftp://example.com").is_err());
+    }
+
+    #[test]
     fn test_should_warn_for_http_url_accepts_https_without_warning() {
         assert!(!should_warn_for_http_url("https://example.com"));
     }
@@ -154,9 +187,7 @@ mod tests {
 mod gpui_tests {
     use super::validate_form;
     use crate::fulgur::settings::ServerProfile;
-    use crate::fulgur::ui::sheets::edit_profile::form_state::{
-        DEVICE_KEY_PLACEHOLDER, gpui_tests::make_form_state,
-    };
+    use crate::fulgur::ui::sheets::edit_profile::form_state::gpui_tests::make_form_state;
     use crate::test_support::{open_inert_window, setup_test_globals_with};
     use gpui_kit::TestAppContext;
 
@@ -233,6 +264,13 @@ mod gpui_tests {
             case(
                 NEW_PROFILE_ID,
                 "Other",
+                "example.com:3000",
+                "",
+                Err("Server URL must start with http:// or https://."),
+            ),
+            case(
+                NEW_PROFILE_ID,
+                "Other",
                 "https://example.com",
                 "invalid",
                 Err("Email address is not valid."),
@@ -254,7 +292,7 @@ mod gpui_tests {
                     case.name,
                     case.url,
                     case.email,
-                    DEVICE_KEY_PLACEHOLDER,
+                    "",
                     false,
                     false,
                     window,

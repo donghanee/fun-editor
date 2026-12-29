@@ -1,9 +1,10 @@
-use crate::fulgur::settings::{Settings, Themes};
+use crate::fulgur::settings::{Settings, ThemeFile, Themes};
 use crate::fulgur::shared_state::SharedAppState;
 
+use anyhow::anyhow;
 use gpui_kit::base::input::CursorBlink;
-use gpui_kit::component::{Theme, ThemeConfig, ThemeMode, ThemeRegistry};
-use gpui_kit::{Action, App, BorrowAppContext, SharedString};
+use gpui_kit::component::{Theme, ThemeConfig, ThemeRegistry, ThemeSet};
+use gpui_kit::{App, BorrowAppContext, SharedString};
 use rust_embed::RustEmbed;
 use std::fs;
 use std::path::PathBuf;
@@ -31,8 +32,16 @@ pub struct BundledThemes;
 pub fn apply_theme_config(config: &Rc<ThemeConfig>, cx: &mut App) {
     let theme = Theme::global_mut(cx);
     theme.apply_config(config);
-    theme.focus_ring = false;
     Theme::change(config.mode, None, cx);
+}
+
+/// Turn off the outer focus ring for every control, so focused boxed inputs keep only a
+/// ring-colored border
+///
+/// ### Arguments
+/// - `cx`: The application context
+fn disable_focus_rings(cx: &mut App) {
+    Theme::global_mut(cx).focus_ring = false;
 }
 
 /// Build the caret blink policy matching the cursor blink setting
@@ -86,6 +95,7 @@ fn observe_cursor_blink_setting(cx: &mut App) {
 /// - `cx`: The application context
 /// - `on_themes_loaded`: The callback to call when the themes are loaded
 pub fn init(settings: &Settings, cx: &mut App, on_themes_loaded: impl Fn(&mut App) + 'static) {
+    disable_focus_rings(cx);
     apply_cursor_blink(settings.editor_settings.cursor_blink, cx);
     observe_cursor_blink_setting(cx);
     let theme_name = settings.app_settings.theme.clone();
@@ -118,11 +128,6 @@ pub fn init(settings: &Settings, cx: &mut App, on_themes_loaded: impl Fn(&mut Ap
         Theme::set_scrollbar_mode(scrollbar_show, cx);
     }
     cx.refresh_windows();
-    cx.on_action(|switch: &SwitchThemeMode, cx| {
-        let mode = switch.0;
-        Theme::change(mode, None, cx);
-        cx.refresh_windows();
-    });
 }
 
 /// Apply the selected theme if the theme registry knows it, otherwise keep the current theme
@@ -157,6 +162,29 @@ fn extract_bundled_themes(themes_dir: &PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Check that JSON content is a theme file that both the theme registry and the settings
+/// catalog accept
+///
+/// ### Arguments
+/// - `json`: The content of the theme file
+///
+/// ### Errors
+/// - Returns an error if the content does not parse as a theme set, defines no theme, or lacks
+///   the name, author or theme modes the settings catalog needs to list it.
+///
+/// ### Returns
+/// - `Ok(())`: The content is a usable theme file
+/// - `Err(anyhow::Error)`: Why the content is not a usable theme file
+pub fn validate_theme_json(json: &str) -> anyhow::Result<()> {
+    let theme_set = serde_json::from_str::<ThemeSet>(json)
+        .map_err(|e| anyhow!("not a theme definition: {e}"))?;
+    if theme_set.themes.is_empty() {
+        return Err(anyhow!("it defines no theme"));
+    }
+    serde_json::from_str::<ThemeFile>(json).map_err(|e| anyhow!("missing theme metadata: {e}"))?;
+    Ok(())
+}
+
 /// Get the path to the themes directory
 ///
 /// ### Returns
@@ -188,15 +216,11 @@ pub fn reload_theme_catalog(cx: &mut App) {
     }
 }
 
-#[derive(Action, Clone, PartialEq)]
-#[action(namespace = themes, no_json)]
-pub(crate) struct SwitchThemeMode(pub(crate) ThemeMode);
-
 #[cfg(test)]
 mod tests {
     use super::{
         BundledThemes, CURSOR_BLINK_IDLE_TIMEOUT, CURSOR_BLINK_INTERVAL, cursor_blink_policy,
-        extract_bundled_themes,
+        extract_bundled_themes, validate_theme_json,
     };
     use std::{
         fs,
@@ -272,14 +296,44 @@ mod tests {
         );
         fs::remove_dir_all(&themes_dir).expect("temporary themes test directory should be removed");
     }
+
+    #[test]
+    fn validate_theme_json_accepts_every_bundled_theme() {
+        for file in BundledThemes::iter() {
+            let content = BundledThemes::get(&file).expect("bundled theme should be embedded");
+            let json = std::str::from_utf8(content.data.as_ref())
+                .expect("bundled theme should be valid UTF-8");
+            assert!(
+                validate_theme_json(json).is_ok(),
+                "bundled theme {file} should validate"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_theme_json_rejects_malformed_json() {
+        assert!(validate_theme_json(r#"{"name": "Broken", "#).is_err());
+    }
+
+    #[test]
+    fn validate_theme_json_rejects_a_file_without_themes() {
+        assert!(validate_theme_json("{}").is_err());
+        assert!(validate_theme_json(r#"{"name": "Empty", "author": "me", "themes": []}"#).is_err());
+    }
+
+    #[test]
+    fn validate_theme_json_rejects_a_file_the_settings_catalog_cannot_list() {
+        let without_author = r#"{"name": "Anon", "themes": [{"name": "Anon", "mode": "dark"}]}"#;
+        assert!(validate_theme_json(without_author).is_err());
+    }
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod gpui_tests {
     use super::{
         BundledThemes, CURSOR_BLINK_IDLE_TIMEOUT, apply_cursor_blink, apply_selected_theme,
-        extract_bundled_themes, observe_cursor_blink_setting, reload_theme_catalog,
-        themes_directory_path,
+        disable_focus_rings, extract_bundled_themes, observe_cursor_blink_setting,
+        reload_theme_catalog, themes_directory_path,
     };
     use crate::fulgur::shared_state::SharedAppState;
     use crate::test_support::setup_test_globals;
@@ -334,6 +388,25 @@ mod gpui_tests {
                 cx.theme().theme_name(),
                 &theme_before,
                 "an unknown theme name should leave the active theme untouched"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn test_focus_rings_stay_off_across_theme_changes(cx: &mut TestAppContext) {
+        setup_test_globals(cx);
+        register_bundled_catppuccin_themes(cx);
+        cx.update(|cx| {
+            disable_focus_rings(cx);
+            apply_selected_theme(&SharedString::from(SELECTED_THEME), cx);
+            assert!(
+                !cx.theme().focus_ring,
+                "applying a registered theme should keep focus rings off"
+            );
+            apply_selected_theme(&SharedString::from("Missing Theme"), cx);
+            assert!(
+                !cx.theme().focus_ring,
+                "a selected theme missing from the registry should keep focus rings off"
             );
         });
     }

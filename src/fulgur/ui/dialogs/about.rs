@@ -5,6 +5,7 @@ use gpui_kit::{App, ParentElement, Styled, Window, div, img, px};
 use crate::fulgur::ui::icons::CustomIcon;
 
 const WEBSITE_URL: &str = "https://labs.funiz.com/";
+const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const PRIVACY_POLICY_URL: &str = "https://labs.funiz.com/fun-editor/privacy/";
 
 /// Get the Privacy Policy link label in the UI language.
@@ -40,6 +41,17 @@ pub fn about(window: &mut Window, cx: &mut App) {
                                 Link::new("website-link")
                                     .href(WEBSITE_URL)
                                     .child(WEBSITE_URL),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(CustomIcon::GitHub))
+                            .child(
+                                Link::new("repository-link")
+                                    .href(REPOSITORY_URL)
+                                    .child(REPOSITORY_URL),
                             ),
                     )
                     .child(

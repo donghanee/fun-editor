@@ -3,16 +3,18 @@ use super::{
     EditorTab, FromDuplicateParams, FromFileParams, TabLocation, TabTransferData, initial_csv_state,
 };
 use crate::fulgur::files::file_operations::RemoteFileResult;
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::languages::supported_languages::{
     language_from_content, language_registry_name,
 };
 use crate::fulgur::settings::EditorSettings;
 use crate::fulgur::sync::share::ShareOrigin;
+use crate::fulgur::sync::ssh::sftp::RemoteBaseline;
 use crate::fulgur::sync::ssh::url::RemoteSpec;
-use crate::fulgur::ui::components_utils::{UNTITLED, UTF_8};
+use crate::fulgur::ui::components_utils::UTF_8;
 use crate::fulgur::ui::tabs::tab::TabId;
 use gpui_kit::{App, AppContext, SharedString, Window};
-use std::time::SystemTime;
+use std::path::PathBuf;
 
 impl EditorTab {
     /// Create a new tab
@@ -55,14 +57,17 @@ impl EditorTab {
             original_content_len,
             saved_baseline_known: true,
             restore_cursor: None,
-            remote_version: None,
             encoding: UTF_8.to_string(),
             lossy_decode: false,
+            line_ending: LineEnding::Lf,
+            saved_line_ending: LineEnding::Lf,
             language,
             show_markdown_toolbar: settings.markdown_settings.show_markdown_toolbar,
             show_markdown_preview: settings.markdown_settings.show_markdown_preview,
             file_size_bytes: None,
             file_last_modified: None,
+            file_missing: false,
+            remote_baseline: RemoteBaseline::default(),
             large_file: false,
             csv_view_mode: super::CsvViewMode::Text,
             csv_delimiter: crate::fulgur::files::csv_support::DEFAULT_DELIMITER,
@@ -71,7 +76,9 @@ impl EditorTab {
             log_view: false,
             log_follow: true,
             read_only: false,
-            awaiting_remote_content: false,
+            awaiting_content: false,
+            search_bar: None,
+            edit_generation: 0,
             highlight_colors: settings.highlight_colors,
             explorer_preview: false,
             content_subscription: None,
@@ -100,15 +107,18 @@ impl EditorTab {
         cx: &mut App,
         settings: &EditorSettings,
     ) -> Self {
-        Self::from_unsaved_content(
+        let (contents, line_ending) = LineEnding::normalize(contents.to_string());
+        let mut tab = Self::from_unsaved_content(
             id,
-            contents.to_string(),
+            contents,
             file_name,
             TabLocation::Shared(origin),
             window,
             cx,
             settings,
-        )
+        );
+        tab.adopt_line_ending(line_ending);
+        tab
     }
 
     /// Create a modified tab whose content has never been saved to a file.
@@ -157,14 +167,17 @@ impl EditorTab {
             original_content_len,
             saved_baseline_known: true,
             restore_cursor: None,
-            remote_version: None,
             encoding: UTF_8.to_string(),
             lossy_decode: false,
+            line_ending: LineEnding::Lf,
+            saved_line_ending: LineEnding::Lf,
             language,
             show_markdown_toolbar: settings.markdown_settings.show_markdown_toolbar,
             show_markdown_preview: settings.markdown_settings.show_markdown_preview,
             file_size_bytes: None,
             file_last_modified: None,
+            file_missing: false,
+            remote_baseline: RemoteBaseline::default(),
             large_file,
             csv_view_mode,
             csv_delimiter,
@@ -173,7 +186,9 @@ impl EditorTab {
             log_view: false,
             log_follow: true,
             read_only: false,
-            awaiting_remote_content: false,
+            awaiting_content: false,
+            search_bar: None,
+            edit_generation: 0,
             highlight_colors: settings.highlight_colors && !large_file,
             explorer_preview: false,
             content_subscription: None,
@@ -205,14 +220,8 @@ impl EditorTab {
         } else {
             super::content_fingerprint_from_str(&params.contents)
         };
-        let file_name = params
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(UNTITLED)
-            .to_string();
-
-        let language = language_from_content(&file_name, &params.contents);
+        let title = super::local_file_title(&params.path);
+        let language = language_from_content(&title, &params.contents);
         let (csv_view_mode, csv_delimiter) = initial_csv_state(language, &params.contents);
         let content = cx.new(|cx| {
             super::make_input_state(
@@ -226,7 +235,7 @@ impl EditorTab {
         });
         Self {
             id: params.id,
-            title: file_name.into(),
+            title,
             content,
             location: TabLocation::Local(params.path),
             modified: params.is_modified,
@@ -234,14 +243,17 @@ impl EditorTab {
             original_content_len,
             saved_baseline_known: !params.is_modified,
             restore_cursor: None,
-            remote_version: None,
             encoding: params.encoding,
             lossy_decode: false,
+            line_ending: params.line_ending,
+            saved_line_ending: params.line_ending,
             language,
             show_markdown_toolbar: settings.markdown_settings.show_markdown_toolbar,
             show_markdown_preview: settings.markdown_settings.show_markdown_preview,
             file_size_bytes: Some(content_len as u64),
             file_last_modified: params.file_last_modified,
+            file_missing: false,
+            remote_baseline: RemoteBaseline::default(),
             large_file,
             csv_view_mode,
             csv_delimiter,
@@ -250,11 +262,59 @@ impl EditorTab {
             log_view: false,
             log_follow: true,
             read_only: false,
-            awaiting_remote_content: false,
+            awaiting_content: false,
+            search_bar: None,
+            edit_generation: 0,
             highlight_colors: settings.highlight_colors && !large_file,
             explorer_preview: false,
             content_subscription: None,
         }
+    }
+
+    /// Create a placeholder tab for a local file whose content is read later.
+    ///
+    /// The tab starts empty, locked and awaiting its content, already in
+    /// large-file mode when the file on disk is large, so that it renders as the
+    /// loaded file will until the read lands.
+    ///
+    /// ### Arguments
+    /// - `id`: The ID of the tab
+    /// - `path`: The local file the tab holds
+    /// - `disk_len`: The current size of the file on disk, in bytes
+    /// - `window`: The window to create the tab in
+    /// - `cx`: The application context
+    /// - `settings`: The settings for the input state
+    ///
+    /// ### Returns
+    /// - `EditorTab`: The placeholder tab
+    pub fn from_file_awaiting_content(
+        id: TabId,
+        path: PathBuf,
+        disk_len: u64,
+        window: &mut Window,
+        cx: &mut App,
+        settings: &EditorSettings,
+    ) -> Self {
+        let mut tab = Self::from_file(
+            FromFileParams {
+                id,
+                path,
+                contents: String::new(),
+                encoding: UTF_8.to_string(),
+                line_ending: LineEnding::Lf,
+                is_modified: false,
+                file_last_modified: None,
+            },
+            window,
+            cx,
+            settings,
+        );
+        if disk_len > super::LARGE_FILE_THRESHOLD_BYTES {
+            tab.enter_large_file_mode(window, cx);
+        }
+        tab.file_size_bytes = Some(disk_len);
+        tab.mark_awaiting_content(cx);
+        tab
     }
 
     /// Create a new tab as a duplicate of an existing editor tab.
@@ -300,14 +360,17 @@ impl EditorTab {
             original_content_len,
             saved_baseline_known: true,
             restore_cursor: None,
-            remote_version: None,
             encoding: params.encoding,
             lossy_decode: params.lossy_decode,
+            line_ending: params.line_ending,
+            saved_line_ending: params.line_ending,
             language: params.language,
             show_markdown_toolbar: settings.markdown_settings.show_markdown_toolbar,
             show_markdown_preview: settings.markdown_settings.show_markdown_preview,
             file_size_bytes: None,
             file_last_modified: None,
+            file_missing: false,
+            remote_baseline: RemoteBaseline::default(),
             large_file,
             csv_view_mode,
             csv_delimiter,
@@ -316,7 +379,9 @@ impl EditorTab {
             log_view: false,
             log_follow: true,
             read_only: false,
-            awaiting_remote_content: false,
+            awaiting_content: false,
+            search_bar: None,
+            edit_generation: 0,
             highlight_colors: settings.highlight_colors && !large_file,
             explorer_preview: false,
             content_subscription: None,
@@ -341,12 +406,7 @@ impl EditorTab {
         cx: &mut App,
         settings: &EditorSettings,
     ) -> Self {
-        let file_name = spec
-            .path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&spec.path)
-            .to_string();
+        let file_name = spec.file_name().to_string();
         let language = language_from_content(&file_name, "");
         let (csv_view_mode, csv_delimiter) = initial_csv_state(language, "");
         let (original_content_hash, original_content_len) = super::content_fingerprint_from_str("");
@@ -370,14 +430,17 @@ impl EditorTab {
             original_content_len,
             saved_baseline_known: true,
             restore_cursor: None,
-            remote_version: None,
             encoding: UTF_8.to_string(),
             lossy_decode: false,
+            line_ending: LineEnding::Lf,
+            saved_line_ending: LineEnding::Lf,
             language,
             show_markdown_toolbar: settings.markdown_settings.show_markdown_toolbar,
             show_markdown_preview: settings.markdown_settings.show_markdown_preview,
             file_size_bytes: None,
             file_last_modified: None,
+            file_missing: false,
+            remote_baseline: RemoteBaseline::default(),
             large_file: false,
             csv_view_mode,
             csv_delimiter,
@@ -386,7 +449,9 @@ impl EditorTab {
             log_view: false,
             log_follow: true,
             read_only: false,
-            awaiting_remote_content: false,
+            awaiting_content: false,
+            search_bar: None,
+            edit_generation: 0,
             highlight_colors: settings.highlight_colors,
             explorer_preview: false,
             content_subscription: None,
@@ -449,14 +514,17 @@ impl EditorTab {
             original_content_len,
             saved_baseline_known: true,
             restore_cursor: None,
-            remote_version: result.version,
             encoding: result.encoding,
             lossy_decode: result.lossy,
+            line_ending: result.line_ending,
+            saved_line_ending: result.line_ending,
             language,
             show_markdown_toolbar: settings.markdown_settings.show_markdown_toolbar,
             show_markdown_preview: settings.markdown_settings.show_markdown_preview,
             file_size_bytes: Some(result.file_size as u64),
-            file_last_modified: Some(SystemTime::now()),
+            file_last_modified: result.version.and_then(|version| version.modified()),
+            file_missing: false,
+            remote_baseline: RemoteBaseline::new(result.version),
             large_file,
             csv_view_mode,
             csv_delimiter,
@@ -465,7 +533,9 @@ impl EditorTab {
             log_view: false,
             log_follow: true,
             read_only,
-            awaiting_remote_content: false,
+            awaiting_content: false,
+            search_bar: None,
+            edit_generation: 0,
             highlight_colors: settings.highlight_colors && !large_file,
             explorer_preview: false,
             content_subscription: None,
@@ -496,7 +566,7 @@ impl EditorTab {
     ) -> Self {
         let cursor_position = data.cursor_position;
         let read_only = data.read_only;
-        let awaiting_remote_content = data.awaiting_remote_content;
+        let awaiting_content = data.awaiting_content;
         let large_file = super::is_large_file(data.content.len());
         let content = cx.new(|cx| {
             super::make_input_state(
@@ -521,14 +591,17 @@ impl EditorTab {
             original_content_len: data.original_content_len,
             saved_baseline_known: data.saved_baseline_known,
             restore_cursor: data.restore_cursor,
-            remote_version: data.remote_version,
             encoding: data.encoding,
             lossy_decode: data.lossy_decode,
+            line_ending: data.line_ending,
+            saved_line_ending: data.saved_line_ending,
             language: data.language,
             show_markdown_toolbar: data.show_markdown_toolbar,
             show_markdown_preview: data.show_markdown_preview,
             file_size_bytes: data.file_size_bytes,
             file_last_modified: data.file_last_modified,
+            file_missing: data.file_missing,
+            remote_baseline: data.remote_baseline,
             large_file,
             csv_view_mode: data.csv_view_mode,
             csv_delimiter: data.csv_delimiter,
@@ -537,7 +610,9 @@ impl EditorTab {
             log_view: data.log_view,
             log_follow: true,
             read_only: false,
-            awaiting_remote_content: false,
+            awaiting_content: false,
+            search_bar: None,
+            edit_generation: 0,
             highlight_colors: settings.highlight_colors && !large_file,
             explorer_preview: false,
             content_subscription: None,
@@ -545,8 +620,8 @@ impl EditorTab {
         if read_only {
             tab.make_read_only(cx);
         }
-        if awaiting_remote_content {
-            tab.mark_awaiting_remote_content(cx);
+        if awaiting_content {
+            tab.mark_awaiting_content(cx);
         }
         tab
     }

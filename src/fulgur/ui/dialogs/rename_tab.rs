@@ -1,7 +1,6 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
-use gpui_kit::component::{
-    WindowExt, button::ButtonVariant, dialog::DialogButtonProps, input::Input,
-};
+use crate::fulgur::ui::dialogs::initial_focus::OpenAlertDialogWithFocus;
+use gpui_kit::component::{button::ButtonVariant, dialog::DialogButtonProps, input::Input};
 use gpui_kit::{Context, Focusable, ParentElement, Styled, Window, div, px};
 
 use crate::fulgur::{
@@ -40,9 +39,8 @@ impl Fulgur {
         });
         let rename_tab_input = self.rename_tab_input.clone();
         let entity = cx.entity().clone();
-        window.open_alert_dialog(cx, move |modal, window, cx| {
-            let focus_handle = rename_tab_input.read(cx).focus_handle(cx);
-            window.focus(&focus_handle, cx);
+        let initial_focus = rename_tab_input.read(cx).focus_handle(cx);
+        window.open_alert_dialog_with_focus(initial_focus, cx, move |modal, _window, _cx| {
             let rename_tab_input_clone = rename_tab_input.clone();
             let entity_for_ok = entity.clone();
             modal
@@ -89,6 +87,7 @@ impl Fulgur {
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests {
 
+    use crate::fulgur::state::SnapshotKind;
     use crate::fulgur::{
         Fulgur,
         editor_tab::{EditorTab, TabLocation},
@@ -106,7 +105,7 @@ mod tests {
                 .first()
                 .expect("expected at least one tab")
                 .read(cx)
-                .title()
+                .title(cx)
                 .to_string()
         })
     }
@@ -233,7 +232,9 @@ mod tests {
 
         // A default-named empty scratch tab is not worth persisting.
         let default_tabs = fulgur.read_with(&visual_cx, |this, cx| {
-            this.build_window_state_without_bounds(cx).tabs.len()
+            this.build_window_state_without_bounds(cx, SnapshotKind::Blocking)
+                .tabs
+                .len()
         });
         assert_eq!(default_tabs, 0);
 
@@ -243,7 +244,7 @@ mod tests {
             })
         });
         let titles: Vec<String> = fulgur.read_with(&visual_cx, |this, cx| {
-            this.build_window_state_without_bounds(cx)
+            this.build_window_state_without_bounds(cx, SnapshotKind::Blocking)
                 .tabs
                 .into_iter()
                 .map(|tab_state| tab_state.title)

@@ -2,8 +2,12 @@ use crate::fulgur::ui::icons::CustomIcon;
 use gpui_kit::component::{
     Sizable, StyledExt,
     button::{Button, ButtonVariants},
+    kbd::Kbd,
 };
-use gpui_kit::{Corners, DefiniteLength, Hsla, Pixels, Styled, px, relative};
+use gpui_kit::{
+    Action, AsKeystroke, Corners, DefiniteLength, Div, Hsla, KeyContext, ParentElement, Pixels,
+    Styled, Window, div, px, relative,
+};
 use std::time::SystemTime;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -68,6 +72,26 @@ pub fn button_factory(
         .border_color(border_color)
         .cursor_pointer()
         .corner_radii(CORNERS_SIZE)
+}
+
+/// Wrap the close button that ends a bar, separated from the bar's content by a border
+///
+/// ### Arguments
+/// - `button`: The close button, sized for the bar and with its click handler attached
+/// - `border_color`: The color of the separator
+///
+/// ### Returns
+/// - `Div`: The close section, which keeps its width when the bar runs out of space
+pub fn bar_close_section(button: Button, border_color: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .p_0()
+        .m_0()
+        .border_l_1()
+        .border_color(border_color)
+        .child(button)
 }
 
 /// Returns the platform-appropriate label for the "reveal in file manager" action.
@@ -153,6 +177,31 @@ pub fn format_file_size(bytes: u64) -> String {
     } else {
         format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+/// Get one `Kbd` per keystroke of the binding an action resolves to, so a chord shows in full.
+///
+/// gpui-component's own `Kbd` lookups keep only a binding's first keystroke, which shows
+/// every `cmd-k` chord as a bare `cmd-k`.
+///
+/// ### Arguments
+/// - `action`: The action whose binding to display
+/// - `context`: The key context the binding is resolved in
+/// - `window`: The window the keymap is read from
+///
+/// ### Returns
+/// - `Some(Vec<Kbd>)`: The keystrokes of the highest-precedence binding, in order
+/// - `None`: The action has no binding in that context
+pub fn action_chord(action: &dyn Action, context: &str, window: &Window) -> Option<Vec<Kbd>> {
+    let context = KeyContext::parse(context).ok()?;
+    let binding = window.highest_precedence_binding_for_action_in_context(action, context)?;
+    Some(
+        binding
+            .keystrokes()
+            .iter()
+            .map(|keystroke| Kbd::new(keystroke.as_keystroke().clone()))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

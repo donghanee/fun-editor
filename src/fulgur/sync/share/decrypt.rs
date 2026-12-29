@@ -5,6 +5,7 @@ use crate::fulgur::shared_state::SyncState;
 use crate::fulgur::sync::share;
 use crate::fulgur::ui::components_utils::format_local_datetime;
 use crate::fulgur::utils::crypto_helper::{self, load_private_key_from_keychain};
+use crate::fulgur::utils::drop_guard::DropGuard;
 use fulgur_common::api::shares::SharedFileResponse;
 use gpui_kit::SharedString;
 use gpui_kit::component::notification::NotificationType;
@@ -87,6 +88,17 @@ struct DecryptionOutcome {
     retry_count: usize,
     /// Number of files dropped after exhausting the decryption attempt cap.
     quarantined_count: usize,
+    /// Number of files that decrypted but whose content could not be opened.
+    rejected_content_count: usize,
+}
+
+/// Stage at which a pending share failed to decode.
+enum ShareDecodeError {
+    /// Decryption failed. A key change can fix it, so it is retried with backoff.
+    Decrypt(anyhow::Error),
+    /// The decrypted payload could not be decompressed, exceeded the size cap,
+    /// or was not UTF-8.
+    Content(anyhow::Error),
 }
 
 /// Start a one-shot background decryption pass for a profile when encrypted
@@ -119,8 +131,9 @@ pub fn start_decryption_if_idle(
     let sync_state = Arc::clone(sync_state);
     let http_agent = Arc::clone(http_agent);
     thread::spawn(move || {
+        let _in_flight =
+            DropGuard::new(|| sync_state.decrypt_in_flight.store(false, Ordering::Release));
         run_decryption_pass(&profile, &sync_state, &http_agent);
-        sync_state.decrypt_in_flight.store(false, Ordering::Release);
     });
 }
 
@@ -197,8 +210,10 @@ fn run_decryption_pass(profile: &ServerProfile, sync_state: &SyncState, http_age
 
                 let decoded =
                     crypto_helper::decrypt_bytes(&shared_file.content, encryption_key.as_str())
+                        .map_err(ShareDecodeError::Decrypt)
                         .and_then(|compressed_bytes| {
                             share::decompress_content(&compressed_bytes, server_max_size)
+                                .map_err(ShareDecodeError::Content)
                         });
 
                 match decoded {
@@ -220,7 +235,16 @@ fn run_decryption_pass(profile: &ServerProfile, sync_state: &SyncState, http_age
                         decrypted_ids.push(shared_file.id.clone());
                         log::info!("Decrypted shared file: {}", shared_file.file_name);
                     }
-                    Err(e) => {
+                    Err(ShareDecodeError::Content(e)) => {
+                        sync_state.share_retry_state.lock().remove(&shared_file.id);
+                        outcome.rejected_content_count += 1;
+                        log::warn!(
+                            "Rejecting shared file '{}' for profile {profile_id}: it decrypted but its content cannot be opened ({e}). \
+                             This does not change on retry, so the share is dropped and will expire server-side.",
+                            shared_file.file_name
+                        );
+                    }
+                    Err(ShareDecodeError::Decrypt(e)) => {
                         let attempts = {
                             let mut retry_state = sync_state.share_retry_state.lock();
                             let entry = retry_state.entry(shared_file.id.clone()).or_insert(
@@ -387,6 +411,14 @@ impl DecryptionOutcome {
                     self.quarantined_count
                 )),
             ))
+        } else if self.rejected_content_count > 0 {
+            Some((
+                "share-content-rejected",
+                SharedString::from(format!(
+                    "{profile_name}: Could not open {} shared file(s) because their content is corrupt, not valid text, or larger than this device accepts. They will not be retried.",
+                    self.rejected_content_count
+                )),
+            ))
         } else if self.decrypt_failures > 0 {
             Some((
                 "share-decryption-failed",
@@ -538,6 +570,23 @@ mod tests {
             assert!(retry.next_retry_at >= before + KEY_RETRY_DELAY);
             assert!(retry.next_retry_at <= after + KEY_RETRY_DELAY);
         }
+    }
+
+    #[test]
+    fn test_rejected_content_reports_its_own_notification_not_a_key_problem() {
+        let sync_state = make_sync_state();
+        let outcome = DecryptionOutcome {
+            rejected_content_count: 1,
+            ..DecryptionOutcome::default()
+        };
+        outcome.publish_notification("Profile", &sync_state);
+        assert_eq!(
+            sync_state
+                .last_share_receive_error_signature
+                .lock()
+                .as_deref(),
+            Some("share-content-rejected")
+        );
     }
 
     fn make_origin(source_device_name: Option<&str>) -> share::ShareOrigin {

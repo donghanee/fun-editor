@@ -1,6 +1,7 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 mod flowchart;
 mod math;
+mod zoomed_block;
 
 use crate::fulgur::files::csv_support::{CsvDialect, serialize_csv};
 use crate::fulgur::ui::copy_button::CopyButton;
@@ -8,19 +9,23 @@ use crate::fulgur::ui::tabs::markdown_preview_source::MarkdownPreviewSource;
 use crate::fulgur::ui::tabs::tab::TabId;
 use crate::fulgur::utils::markdown_images::workspace_image_source;
 use crate::fulgur::{Fulgur, tab::Tab};
-use gpui_kit::base::text::{TaskToggleEvent, TextView, TextViewState};
 use gpui_kit::component::{
     h_flex,
-    text::{FrontmatterPlugin, MarkdownExtensions, TableData},
+    text::{
+        FrontmatterPlugin, MarkdownExtensions, SelectionFormat, TableData, TaskToggleEvent,
+        TextView, TextViewState, TextViewStyle,
+    },
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, Window, div, px, rems,
+    StyleRefinement, Styled, Window, div, px, rems,
 };
 
 /// Reading width the Markdown preview is capped at when the width limit is enabled.
 const MARKDOWN_PREVIEW_MAX_WIDTH: f32 = 800.0;
+
+const MARKDOWN_PREVIEW_SELECTION_FORMAT: SelectionFormat = SelectionFormat::SourceAcrossStyles;
 
 impl Fulgur {
     /// Bind the inline preview panel to an editor tab, reusing the current
@@ -65,6 +70,73 @@ impl Fulgur {
         }
     }
 
+    /// Build the text view of a Markdown preview, shared by the inline panel
+    /// and the dedicated preview tab so both behave the same.
+    ///
+    /// ### Arguments
+    /// - `preview`: The preview source to render
+    /// - `cx`: The window context
+    ///
+    /// ### Returns
+    /// - `TextView`: The scrollable, selectable preview, with links, images,
+    ///   code block and table actions, and task toggles wired, ready to be padded
+    pub(super) fn markdown_preview_text_view(
+        &self,
+        preview: &Entity<MarkdownPreviewSource>,
+        cx: &Context<Self>,
+    ) -> TextView {
+        let (view_state, base_dir) = {
+            let preview = preview.read(cx);
+            (
+                preview.view_state(),
+                preview.base_dir().map(std::path::Path::to_path_buf),
+            )
+        };
+        let load_remote_images = self
+            .settings
+            .editor_settings
+            .markdown_settings
+            .load_remote_images;
+        let image_base_dir = base_dir.clone();
+        let link_tooltip = Self::markdown_link_tooltip(base_dir.clone());
+        let boundary = base_dir.as_deref().map(|dir| self.workspace_boundary(dir));
+        let link_handler = Self::markdown_link_handler(
+            self.remote_document_context(preview.read(cx).source_tab_id(), cx),
+            base_dir,
+            boundary.clone(),
+            cx,
+        );
+        // Fenced code uses the theme's fixed monospace size instead of inheriting
+        // the preview's body size. Keep the theme's proportions at every zoom.
+        let mono = gpui_kit::base::Theme::global(cx)
+            .tokens
+            .typography
+            .mono_md
+            .size;
+        let code = StyleRefinement::default().text_size(mono * self.document_zoom.scale());
+        let text_view = TextView::new(&view_state)
+            .style(TextViewStyle::default().code_block(code))
+            .image_source(move |uri| {
+                workspace_image_source(
+                    uri,
+                    image_base_dir.as_deref(),
+                    load_remote_images,
+                    boundary.as_deref(),
+                )
+            })
+            .markdown_extensions(self.markdown_preview_extensions(&view_state))
+            .scrollable(true)
+            .selectable(true)
+            .selection_format(MARKDOWN_PREVIEW_SELECTION_FORMAT)
+            .on_link_click(link_handler)
+            .link_tooltip(link_tooltip)
+            .code_block_actions(|code_block, _window, _cx| {
+                Self::markdown_code_block_copy(code_block.code())
+            })
+            .table_actions(Self::markdown_table_actions);
+        Self::with_markdown_task_toggles(text_view, preview, cx)
+    }
+
     /// Make a markdown preview's task checkboxes edit their source buffer.
     ///
     /// ### Arguments
@@ -75,7 +147,7 @@ impl Fulgur {
     /// ### Returns
     /// - `TextView`: The text view, with clickable task checkboxes when the
     ///   source buffer accepts edits, and static ones otherwise
-    pub(super) fn with_markdown_task_toggles(
+    fn with_markdown_task_toggles(
         text_view: TextView,
         preview: &Entity<MarkdownPreviewSource>,
         cx: &App,
@@ -147,10 +219,11 @@ impl Fulgur {
         &self,
         view: &Entity<TextViewState>,
     ) -> MarkdownExtensions {
+        let zoom = self.document_zoom.scale();
         let extensions = MarkdownExtensions::default()
-            .plugin(flowchart::FlowchartPlugin)
+            .plugin(flowchart::FlowchartPlugin { zoom })
             .plugin(math::MathPlugin::Inline(view.downgrade()))
-            .plugin(math::MathPlugin::Display(view.downgrade()));
+            .plugin(math::MathPlugin::Display(view.downgrade(), zoom));
         if self
             .settings
             .editor_settings
@@ -163,7 +236,7 @@ impl Fulgur {
         }
     }
 
-    /// Apply the image-loading policy and lay out a Markdown preview.
+    /// Lay out a Markdown preview.
     ///
     /// ### Arguments
     /// - `preview`: The preview text view to lay out
@@ -172,16 +245,8 @@ impl Fulgur {
     /// - `Div`: A full-size container whose reading column fills the available
     ///   width, or is capped at `MARKDOWN_PREVIEW_MAX_WIDTH` and centered when
     ///   the limit is enabled.
-    pub(super) fn layout_markdown_preview(
-        &self,
-        preview: TextView,
-        root: Option<std::path::PathBuf>,
-    ) -> Div {
+    pub(super) fn layout_markdown_preview(&self, preview: TextView) -> Div {
         let settings = &self.settings.editor_settings.markdown_settings;
-        let load_remote_images = settings.load_remote_images;
-        let preview = preview.image_source(move |uri| {
-            workspace_image_source(uri, load_remote_images, root.as_deref())
-        });
         // The column takes the pane's full width and may shrink below its
         // content, so narrowing a split or window reflows the document.
         let column = div()

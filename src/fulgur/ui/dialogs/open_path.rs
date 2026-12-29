@@ -1,6 +1,7 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 use std::path::PathBuf;
 
+use crate::fulgur::ui::dialogs::initial_focus::OpenAlertDialogWithFocus;
 use gpui_kit::component::{
     WindowExt, button::ButtonVariant, dialog::DialogButtonProps, notification::NotificationType,
 };
@@ -8,16 +9,17 @@ use gpui_kit::{
     AppContext, Context, Focusable, ParentElement, SharedString, Styled, Window, div, px,
 };
 
-use super::path_browser::PathBrowser;
+use super::path_browser::{PathBrowser, expand_home};
 use crate::fulgur::Fulgur;
 
 /// Validate a raw path string entered by the user for the open-file dialog.
 ///
 /// ### Arguments
-/// - `path_str`: The raw path string to validate (may include leading/trailing whitespace)
+/// - `path_str`: The raw path string to validate (may include leading/trailing whitespace
+///   and a leading `~`, expanded like the embedded path browser does)
 ///
 /// ### Returns
-/// - `Ok(PathBuf)`: a canonicalised `PathBuf` when the string names an existing file
+/// - `Ok(PathBuf)`: the trimmed path, with `~` expanded, when it names an existing file
 /// - `Err(SharedString)`: a human-readable error message for any other case
 fn validate_open_path(path_str: &str) -> Result<PathBuf, SharedString> {
     let trimmed = path_str.trim();
@@ -26,7 +28,7 @@ fn validate_open_path(path_str: &str) -> Result<PathBuf, SharedString> {
             "Please enter a file path",
         )));
     }
-    let path = PathBuf::from(trimmed);
+    let path = expand_home(trimmed);
     if !path.exists() {
         return Err(SharedString::from(format!(
             "Path does not exist: {trimmed}"
@@ -44,9 +46,8 @@ impl Fulgur {
         let path_browser = cx.new(|cx| PathBrowser::new(window, cx));
         let input = path_browser.read(cx).input().clone();
         let input_clone = input.clone();
-        window.open_alert_dialog(cx, move |modal, window, cx| {
-            let focus_handle = input.read(cx).focus_handle(cx);
-            window.focus(&focus_handle, cx);
+        let initial_focus = input.read(cx).focus_handle(cx);
+        window.open_alert_dialog_with_focus(initial_focus, cx, move |modal, _window, _cx| {
             let entity_ok = entity.clone();
             let input_ok = input_clone.clone();
             let path_browser = path_browser.clone();
@@ -145,6 +146,16 @@ mod tests {
         assert!(
             result.is_ok(),
             "leading/trailing whitespace should be trimmed before validation"
+        );
+    }
+
+    #[test]
+    fn test_validate_open_path_expands_the_home_tilde() {
+        let result = validate_open_path(" ~ ");
+        let message = result.expect_err("the home folder is not a file");
+        assert!(
+            message.starts_with("Path is not a file"),
+            "`~` must be expanded to the home folder before the existence check, got: {message}"
         );
     }
 

@@ -2,14 +2,16 @@
 //! The command palette catalogue.
 
 use super::layout::PaletteContext;
-use crate::fulgur::Fulgur;
+use crate::fulgur::editor_tab::MAX_FOLD_LEVEL;
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::ui::{
     icons::CustomIcon,
     menus::{
         About, CheckForUpdates, ClearRecentFiles, CloseAllFiles, CloseFile, CloseWindow,
-        FindAndReplace, FindInFile, GetTheme, JumpToLine, KEY_CONTEXT_FULGUR, KEY_CONTEXT_INPUT,
-        NewFile, NewWindow, NextTab, OpenFile, OpenPath, OpenRemote, PreviousTab, PrintFile, Quit,
-        SaveFile, SaveFileAs, SelectTheme, SettingsTab, ToggleColorPicker, ViewLog,
+        FindAndReplace, FindInFile, FoldAll, FoldAtLevel, GetTheme, JumpToLine, KEY_CONTEXT_FULGUR,
+        KEY_CONTEXT_INPUT, NewFile, NewWindow, NextTab, OpenConfigFolder, OpenFile, OpenPath,
+        OpenRemote, PreviousTab, PrintFile, Quit, SaveFile, SaveFileAs, SelectTheme, SettingsTab,
+        ToggleColorPicker, ToggleFold, UnfoldAll, ViewLog,
     },
 };
 use gpui_kit::Action;
@@ -91,6 +93,28 @@ impl KeybindingHint {
     }
 }
 
+/// The palette labels of the Fold Level commands, indexed by level minus one.
+const FOLD_LEVEL_LABELS: [&str; MAX_FOLD_LEVEL] = [
+    "Fold level 1",
+    "Fold level 2",
+    "Fold level 3",
+    "Fold level 4",
+    "Fold level 5",
+    "Fold level 6",
+    "Fold level 7",
+];
+
+/// Korean labels of the fold-at-level commands, indexed like `FOLD_LEVEL_LABELS`.
+const FOLD_LEVEL_LABELS_KO: [&str; MAX_FOLD_LEVEL] = [
+    "1단계 접기",
+    "2단계 접기",
+    "3단계 접기",
+    "4단계 접기",
+    "5단계 접기",
+    "6단계 접기",
+    "7단계 접기",
+];
+
 /// A single command offered by the command palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PaletteCommand {
@@ -111,6 +135,13 @@ pub enum PaletteCommand {
     Quit,
     AddCursorAbove,
     AddCursorBelow,
+    ToggleFold,
+    FoldAll,
+    UnfoldAll,
+    /// Fold the blocks at one nesting level, from 1 to `MAX_FOLD_LEVEL`.
+    FoldAtLevel(usize),
+    ConvertLineEndingsToLf,
+    ConvertLineEndingsToCrlf,
     FindInFile,
     FindAndReplace,
     JumpToLine,
@@ -121,6 +152,7 @@ pub enum PaletteCommand {
     ToggleLogView,
     ToggleColorPicker,
     ViewLog,
+    OpenConfigFolder,
     SelectTheme,
     GetMoreThemes,
     NextTab,
@@ -142,7 +174,7 @@ impl PaletteCommand {
     ///
     /// Grouping is derived from [`Self::group`], so a command added here lands in its
     /// group automatically and cannot go missing from the palette.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 54] = [
         Self::NewFile,
         Self::NewWindow,
         Self::OpenFile,
@@ -160,6 +192,18 @@ impl PaletteCommand {
         Self::Quit,
         Self::AddCursorAbove,
         Self::AddCursorBelow,
+        Self::ToggleFold,
+        Self::FoldAll,
+        Self::UnfoldAll,
+        Self::FoldAtLevel(1),
+        Self::FoldAtLevel(2),
+        Self::FoldAtLevel(3),
+        Self::FoldAtLevel(4),
+        Self::FoldAtLevel(5),
+        Self::FoldAtLevel(6),
+        Self::FoldAtLevel(7),
+        Self::ConvertLineEndingsToLf,
+        Self::ConvertLineEndingsToCrlf,
         Self::FindInFile,
         Self::FindAndReplace,
         Self::JumpToLine,
@@ -170,6 +214,7 @@ impl PaletteCommand {
         Self::ToggleLogView,
         Self::ToggleColorPicker,
         Self::ViewLog,
+        Self::OpenConfigFolder,
         Self::SelectTheme,
         Self::GetMoreThemes,
         Self::NextTab,
@@ -207,7 +252,14 @@ impl PaletteCommand {
             | Self::ClearRecentFiles
             | Self::ClearRemoteHistory
             | Self::Quit => PaletteGroup::File,
-            Self::AddCursorAbove | Self::AddCursorBelow => PaletteGroup::Edit,
+            Self::AddCursorAbove
+            | Self::AddCursorBelow
+            | Self::ToggleFold
+            | Self::FoldAll
+            | Self::UnfoldAll
+            | Self::FoldAtLevel(_)
+            | Self::ConvertLineEndingsToLf
+            | Self::ConvertLineEndingsToCrlf => PaletteGroup::Edit,
             Self::FindInFile | Self::FindAndReplace | Self::JumpToLine => PaletteGroup::Search,
             Self::SelectLanguage
             | Self::ToggleMarkdownPreview
@@ -216,6 +268,7 @@ impl PaletteCommand {
             | Self::ToggleLogView
             | Self::ToggleColorPicker
             | Self::ViewLog
+            | Self::OpenConfigFolder
             | Self::SelectTheme
             | Self::GetMoreThemes => PaletteGroup::View,
             Self::NextTab
@@ -254,6 +307,17 @@ impl PaletteCommand {
             Self::Quit => crate::fulgur::i18n::text("Quit Fun Editor"),
             Self::AddCursorAbove => crate::fulgur::i18n::text("Add cursor above"),
             Self::AddCursorBelow => crate::fulgur::i18n::text("Add cursor below"),
+            Self::ToggleFold => crate::fulgur::i18n::text("Toggle fold"),
+            Self::FoldAll => crate::fulgur::i18n::text("Fold all"),
+            Self::UnfoldAll => crate::fulgur::i18n::text("Unfold all"),
+            Self::FoldAtLevel(level) => crate::fulgur::i18n::tr(
+                FOLD_LEVEL_LABELS[level - 1],
+                FOLD_LEVEL_LABELS_KO[level - 1],
+            ),
+            Self::ConvertLineEndingsToLf => crate::fulgur::i18n::text("Convert line endings to LF"),
+            Self::ConvertLineEndingsToCrlf => {
+                crate::fulgur::i18n::text("Convert line endings to CRLF")
+            }
             Self::FindInFile => crate::fulgur::i18n::text("Find in file"),
             Self::FindAndReplace => crate::fulgur::i18n::text("Find and replace"),
             Self::JumpToLine => crate::fulgur::i18n::text("Jump to line..."),
@@ -264,6 +328,7 @@ impl PaletteCommand {
             Self::ToggleLogView => crate::fulgur::i18n::text("Toggle log view"),
             Self::ToggleColorPicker => crate::fulgur::i18n::text("Toggle color picker"),
             Self::ViewLog => crate::fulgur::i18n::text("View log"),
+            Self::OpenConfigFolder => crate::fulgur::i18n::text("Open config folder"),
             Self::SelectTheme => crate::fulgur::i18n::text("Select theme..."),
             Self::GetMoreThemes => crate::fulgur::i18n::text("Get more themes..."),
             Self::NextTab => crate::fulgur::i18n::text("Next tab"),
@@ -304,6 +369,12 @@ impl PaletteCommand {
             Self::Quit => &["exit", "close application"],
             Self::AddCursorAbove => &["multi cursor", "multiple carets", "column", "up"],
             Self::AddCursorBelow => &["multi cursor", "multiple carets", "column", "down"],
+            Self::ToggleFold => &["code folding", "collapse", "expand", "block"],
+            Self::FoldAll => &["code folding", "collapse", "outline"],
+            Self::UnfoldAll => &["code folding", "expand", "reveal"],
+            Self::FoldAtLevel(_) => &["code folding", "collapse", "depth", "nesting"],
+            Self::ConvertLineEndingsToLf => &["eol", "newline", "unix", "linux", "macos"],
+            Self::ConvertLineEndingsToCrlf => &["eol", "newline", "windows", "carriage return"],
             Self::FindInFile => &["search", "locate", "grep"],
             Self::FindAndReplace => &["search", "substitute", "swap"],
             Self::JumpToLine => &["goto", "go to", "line number"],
@@ -314,6 +385,15 @@ impl PaletteCommand {
             Self::ToggleLogView => &["tail", "follow", "trace"],
             Self::ToggleColorPicker => &["colour", "hex", "rgb", "swatch"],
             Self::ViewLog => &["logs", "logger", "debug", "diagnostics", "troubleshoot"],
+            Self::OpenConfigFolder => &[
+                "settings",
+                "data",
+                "state",
+                "directory",
+                "reveal",
+                "finder",
+                "explorer",
+            ],
             Self::SelectTheme => &["colour scheme", "appearance", "dark", "light"],
             Self::GetMoreThemes => &["download", "repository", "install"],
             Self::NextTab => &["forward", "right", "cycle"],
@@ -338,10 +418,11 @@ impl PaletteCommand {
     pub const fn icon(self) -> CustomIcon {
         match self {
             Self::NewFile | Self::PrintFile => CustomIcon::File,
-            Self::NewWindow => CustomIcon::Plus,
-            Self::OpenFile | Self::OpenFromPath | Self::ShowActiveTabInFileManager => {
-                CustomIcon::FolderOpen
-            }
+            Self::NewWindow | Self::UnfoldAll => CustomIcon::Plus,
+            Self::OpenFile
+            | Self::OpenFromPath
+            | Self::ShowActiveTabInFileManager
+            | Self::OpenConfigFolder => CustomIcon::FolderOpen,
             Self::OpenRemoteFile => CustomIcon::Server,
             Self::SaveFile | Self::SaveFileAs => CustomIcon::Save,
             Self::ShareFile => CustomIcon::Upload,
@@ -349,14 +430,17 @@ impl PaletteCommand {
             | Self::CloseAllFiles
             | Self::CloseTabsToLeft
             | Self::CloseOtherTabs => CustomIcon::Close,
-            Self::ClearRecentFiles | Self::ClearRemoteHistory => CustomIcon::Minus,
+            Self::ClearRecentFiles | Self::ClearRemoteHistory | Self::FoldAll => CustomIcon::Minus,
             Self::AddCursorAbove => CustomIcon::ChevronUp,
             Self::AddCursorBelow => CustomIcon::ChevronDown,
+            Self::FoldAtLevel(_) => CustomIcon::ListNumbered,
             Self::CloseWindow | Self::Quit => CustomIcon::WindowClose,
             Self::FindInFile => CustomIcon::Search,
-            Self::FindAndReplace => CustomIcon::Replace,
+            Self::FindAndReplace
+            | Self::ConvertLineEndingsToLf
+            | Self::ConvertLineEndingsToCrlf => CustomIcon::Replace,
             Self::JumpToLine | Self::ToggleLogView | Self::ViewLog => CustomIcon::List,
-            Self::SelectLanguage => CustomIcon::Code,
+            Self::SelectLanguage | Self::ToggleFold => CustomIcon::Code,
             Self::ToggleMarkdownPreview => CustomIcon::FileCode,
             Self::ToggleMarkdownToolbar | Self::OpenSettings => CustomIcon::Menu,
             Self::ToggleCsvView => CustomIcon::Table,
@@ -396,6 +480,7 @@ impl PaletteCommand {
             Self::JumpToLine => Some(KeybindingHint::fulgur(JumpToLine)),
             Self::ToggleColorPicker => Some(KeybindingHint::fulgur(ToggleColorPicker)),
             Self::ViewLog => Some(KeybindingHint::fulgur(ViewLog)),
+            Self::OpenConfigFolder => Some(KeybindingHint::fulgur(OpenConfigFolder)),
             Self::SelectTheme => Some(KeybindingHint::fulgur(SelectTheme)),
             Self::GetMoreThemes => Some(KeybindingHint::fulgur(GetTheme)),
             Self::NextTab => Some(KeybindingHint::fulgur(NextTab)),
@@ -405,8 +490,14 @@ impl PaletteCommand {
             Self::About => Some(KeybindingHint::fulgur(About)),
             Self::AddCursorAbove => Some(KeybindingHint::editor(AddCursorAbove)),
             Self::AddCursorBelow => Some(KeybindingHint::editor(AddCursorBelow)),
+            Self::ToggleFold => Some(KeybindingHint::fulgur(ToggleFold)),
+            Self::FoldAll => Some(KeybindingHint::fulgur(FoldAll)),
+            Self::UnfoldAll => Some(KeybindingHint::fulgur(UnfoldAll)),
+            Self::FoldAtLevel(level) => Some(KeybindingHint::fulgur(FoldAtLevel(level))),
             Self::ShareFile
             | Self::ClearRemoteHistory
+            | Self::ConvertLineEndingsToLf
+            | Self::ConvertLineEndingsToCrlf
             | Self::SelectLanguage
             | Self::ToggleMarkdownPreview
             | Self::ToggleMarkdownToolbar
@@ -444,10 +535,10 @@ impl PaletteCommand {
             | Self::SelectTheme
             | Self::GetMoreThemes
             | Self::ViewLog
+            | Self::OpenConfigFolder
             | Self::OpenSettings
+            | Self::CheckForUpdates
             | Self::About => true,
-            // Mac App Store builds update through the App Store, never a direct download.
-            Self::CheckForUpdates => Fulgur::direct_updates_enabled(),
             Self::SaveFile
             | Self::SaveFileAs
             | Self::PrintFile
@@ -463,6 +554,16 @@ impl PaletteCommand {
             Self::CloseFile | Self::CloseAllFiles | Self::RenameActiveTab => context.tab_count > 0,
             Self::ClearRecentFiles => context.has_recent_files,
             Self::ClearRemoteHistory => context.has_remote_history,
+            Self::ToggleFold | Self::FoldAll | Self::UnfoldAll => context.fold_depth > 0,
+            Self::FoldAtLevel(level) => level <= context.fold_depth,
+            Self::ConvertLineEndingsToLf => matches!(
+                context.convertible_line_ending,
+                Some(LineEnding::Crlf | LineEnding::Mixed)
+            ),
+            Self::ConvertLineEndingsToCrlf => matches!(
+                context.convertible_line_ending,
+                Some(LineEnding::Lf | LineEnding::Mixed)
+            ),
             Self::ToggleMarkdownPreview => context.is_markdown && !context.is_large_file,
             Self::ToggleMarkdownToolbar => context.is_markdown,
             Self::ToggleCsvView => context.is_csv && !context.is_large_file,

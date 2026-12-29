@@ -1,4 +1,5 @@
 use super::{EncodedContents, encode_for_save, read_document};
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::{Fulgur, editor_tab::replace_editor_text, i18n::tr, ui::tabs::tab::TabId};
 use gpui_kit::component::{
     WindowExt, button::Button, dialog::DialogButtonProps, h_flex, notification::NotificationType,
@@ -76,7 +77,7 @@ impl Fulgur {
         let Some(tab) = self.editor_tab(id, cx) else {
             return;
         };
-        if tab.modified || tab.large_file || tab.awaiting_remote_content {
+        if tab.modified || tab.large_file || tab.awaiting_content {
             Self::encoding_notice(
                 window,
                 cx,
@@ -91,22 +92,53 @@ impl Fulgur {
         let path = tab.file_path().cloned();
         let buffer = tab.content.read(cx).text().clone();
         let current = tab.encoding.clone();
+        let line_ending = tab.line_ending;
         let lossy = tab.lossy_decode;
         let original_path = path.clone();
-        let worker=cx.background_executor().spawn(async move {
-            let bytes=if let Some(path)=path {
+        let worker = cx.background_executor().spawn(async move {
+            let bytes = if let Some(path) = path {
                 read_document(std::fs::File::open(path)?)?
             } else {
-                anyhow::ensure!(!lossy, "Reload the original bytes or open a local copy.");
-                let EncodedContents::Encoded(bytes)=encode_for_save(&buffer.to_string(),&current) else {
-                    anyhow::bail!("Original bytes are unavailable.");
+                anyhow::ensure!(
+                    !lossy,
+                    "{}",
+                    tr(
+                        "Reload the original bytes or open a local copy.",
+                        "원본을 다시 불러오거나 로컬 복사본을 여세요.",
+                    )
+                );
+                let EncodedContents::Encoded(bytes) =
+                    encode_for_save(&buffer.to_string(), &current, line_ending)
+                else {
+                    anyhow::bail!(
+                        "{}",
+                        tr(
+                            "Original bytes are unavailable.",
+                            "원본 바이트를 확인할 수 없습니다.",
+                        )
+                    );
                 };
                 bytes
             };
-            let codec=encoding_rs::Encoding::for_label(if label=="UTF-8-BOM" {b"UTF-8"} else {label.as_bytes()}).expect("listed encoding");
-            let (text,lossy)=codec.decode_with_bom_removal(&bytes);
-            anyhow::ensure!(!lossy && matches!(encode_for_save(&text,label), EncodedContents::Encoded(encoded) if encoded==bytes), "{}", tr("These bytes do not round-trip in this encoding.", "이 인코딩으로 원본 바이트를 보존할 수 없습니다."));
-            anyhow::Ok(text.into_owned())
+            let codec = encoding_rs::Encoding::for_label(if label == "UTF-8-BOM" {
+                b"UTF-8"
+            } else {
+                label.as_bytes()
+            })
+            .expect("listed encoding");
+            let (text, lossy) = codec.decode_with_bom_removal(&bytes);
+            let (text, ending) = LineEnding::normalize(text.into_owned());
+            anyhow::ensure!(
+                !lossy
+                    && matches!(encode_for_save(&text, label, ending),
+                    EncodedContents::Encoded(encoded) if encoded == bytes),
+                "{}",
+                tr(
+                    "These bytes do not round-trip in this encoding.",
+                    "이 인코딩으로 원본 바이트를 보존할 수 없습니다.",
+                )
+            );
+            anyhow::Ok((text, ending))
         });
         cx.spawn_in(window, async move |view, w| {
             let result = worker.await;
@@ -121,13 +153,14 @@ impl Fulgur {
                         return;
                     }
                     match result {
-                        Ok(text) => {
+                        Ok((text, line_ending)) => {
                             this.update_editor_tab(id, cx, |tab, cx| {
                                 tab.content.update(cx, |state, cx| {
                                     replace_editor_text(state, &text, w, cx);
                                 });
                                 label.clone_into(&mut tab.encoding);
                                 tab.lossy_decode = false;
+                                tab.adopt_line_ending(line_ending);
                                 tab.set_original_content_from_str(&text);
                                 tab.modified = false;
                                 cx.notify();
@@ -155,7 +188,7 @@ impl Fulgur {
         let Some(tab) = self.editor_tab(id, cx) else {
             return;
         };
-        if tab.blocks_user_edits() || tab.awaiting_remote_content {
+        if tab.blocks_user_edits() {
             Self::encoding_notice(
                 window,
                 cx,
@@ -164,7 +197,11 @@ impl Fulgur {
             return;
         }
         if !matches!(
-            encode_for_save(&tab.content.read(cx).text().to_string(), label),
+            encode_for_save(
+                &tab.content.read(cx).text().to_string(),
+                label,
+                tab.line_ending
+            ),
             EncodedContents::Encoded(_)
         ) {
             Self::encoding_notice(

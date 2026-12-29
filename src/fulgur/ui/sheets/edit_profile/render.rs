@@ -17,6 +17,8 @@ pub(super) fn render_form_body(state: &Arc<ProfileFormState>, cx: &App) -> impl 
     let dedup_for_switch = Arc::clone(&state.is_deduplication);
     let activate_checked = *state.is_active.lock();
     let dedup_checked = *state.is_deduplication.lock();
+    let remove_key_for_switch = Arc::clone(&state.remove_device_key);
+    let remove_key_checked = *state.remove_device_key.lock();
 
     v_flex()
         .gap_4()
@@ -42,16 +44,47 @@ pub(super) fn render_form_body(state: &Arc<ProfileFormState>, cx: &App) -> impl 
         .child(field_label("Email", cx))
         .child(Input::new(&state.email_input))
         .child(field_label("Device Key", cx))
-        .child(Input::new(&state.device_key_input))
+        .child(
+            Input::new(&state.device_key_input)
+                .id("edit-profile-device-key")
+                .mask_toggle(),
+        )
         .when(!state.is_new, |el| {
             el.child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        crate::fulgur::i18n::text("Device key is stored in the system keychain. Leave the placeholder to keep the existing key."),
+                        crate::fulgur::i18n::text("Device key is stored in the system keychain. Type a new key to replace it."),
                     ),
             )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(field_label("Remove the saved key", cx))
+                    .child(
+                        Switch::new("edit-profile-remove-key")
+                            .checked(remove_key_checked)
+                            .on_click(move |val: &bool, _window, _cx| {
+                                *remove_key_for_switch.lock() = *val;
+                            }),
+                    ),
+            )
+        })
+        .when_some(state.own_key_fingerprint.clone(), |el, fingerprint| {
+            el.child(field_label("Encryption key fingerprint", cx))
+                .child(div().text_sm().font_family("monospace").child(fingerprint))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(crate::fulgur::i18n::text(
+                            "Other devices show this fingerprint for this device when sharing. If theirs differs, do not trust the new key.",
+                        )),
+                )
         })
         .child(
             h_flex()
@@ -78,10 +111,10 @@ pub(super) fn render_form_body(state: &Arc<ProfileFormState>, cx: &App) -> impl 
 ///
 /// ### Returns
 /// - `impl IntoElement`: The styled label element.
-fn field_label(label: &str, cx: &App) -> impl IntoElement {
+fn field_label(label: &'static str, cx: &App) -> impl IntoElement {
     div()
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(cx.theme().foreground)
-        .child(label.to_string())
+        .child(crate::fulgur::i18n::text(label))
 }

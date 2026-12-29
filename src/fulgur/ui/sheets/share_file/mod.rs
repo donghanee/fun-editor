@@ -6,11 +6,9 @@ mod view;
 pub use state::ShareSheetState;
 
 use crate::fulgur::{Fulgur, settings::ServerProfile};
-use actions::spawn_profile_device_fetch;
-use gpui_kit::component::{
-    WindowExt, notification::NotificationType, scroll::ScrollableElement, v_flex,
-};
-use gpui_kit::{Context, ParentElement, SharedString, Styled, Window, px};
+use actions::{pin_loaded_device_keys, spawn_profile_device_fetch};
+use gpui_kit::component::{WindowExt, notification::NotificationType};
+use gpui_kit::{Context, ParentElement, SharedString, Window, px};
 use std::{sync::Arc, time::Duration};
 use view::{make_device_list, render_footer};
 
@@ -82,7 +80,8 @@ impl Fulgur {
         Self::show_share_sheet(state, window, cx);
     }
 
-    /// Drive periodic re-renders while the share sheet is open and at least one profile is still loading.
+    /// Drive periodic re-renders while the share sheet is open and at least one profile is still loading,
+    /// pinning the keys of devices seen for the first time as their profile loads.
     ///
     /// ### Arguments
     /// - `state`: Shared sheet state.
@@ -104,10 +103,14 @@ impl Fulgur {
                     if !state.active.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
+                    // Read before pinning, so a fetch landing in between is
+                    // pinned on the next tick instead of being missed.
+                    let settled = state.all_settled();
                     let _ = async_cx.update(|_, cx| {
+                        pin_loaded_device_keys(&state, cx);
                         entity.update(cx, |_, cx| cx.notify());
                     });
-                    if state.all_settled() {
+                    if settled {
                         return;
                     }
                 }
@@ -140,13 +143,7 @@ impl Fulgur {
     /// - `cx`: The application context.
     fn show_share_sheet(state: Arc<ShareSheetState>, window: &mut Window, cx: &mut Context<Self>) {
         let entity = cx.entity();
-        let viewport_height = window.viewport_size().height;
         window.open_sheet(cx, move |sheet, _window, cx| {
-            #[cfg(target_os = "linux")]
-            let sheet_overhead = px(200.0);
-            #[cfg(not(target_os = "linux"))]
-            let sheet_overhead = px(150.0);
-            let max_height = px((viewport_height - sheet_overhead).into());
             let state_for_list = Arc::clone(&state);
             let state_for_footer = Arc::clone(&state);
             let state_for_close = Arc::clone(&state);
@@ -160,13 +157,7 @@ impl Fulgur {
                         this.release_share_sheet_state(&state_for_close);
                     });
                 })
-                .child(
-                    v_flex()
-                        .overflow_y_scrollbar()
-                        .gap_2()
-                        .h(max_height)
-                        .child(make_device_list(&state_for_list, cx)),
-                )
+                .child(make_device_list(&state_for_list, cx))
                 .footer(render_footer(state_for_footer, entity.clone()))
         });
     }

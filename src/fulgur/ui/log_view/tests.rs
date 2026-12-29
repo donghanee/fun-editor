@@ -1,12 +1,19 @@
 use super::LogFilePosition;
 use super::tail::LogTailChunk;
+use super::tail::MAX_TAIL_READ_BYTES;
+use super::tail::read_new_log_bytes;
 use crate::fulgur::Fulgur;
-use crate::fulgur::editor_tab::TabLocation;
+use crate::fulgur::editor_tab::replace_editor_text;
+use crate::fulgur::editor_tab::{LARGE_FILE_THRESHOLD_BYTES, TabLocation};
 use crate::fulgur::files::file_watcher::FileWatchEvent;
 use crate::fulgur::files::file_watcher::test_helpers::setup_fulgur;
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::ui::tabs::editor_tab::content_fingerprint_from_str;
 use crate::fulgur::ui::tabs::tab::TabId;
-use crate::test_support::{notification_count, setup_fulgur_with_root};
+use crate::test_support::{
+    has_active_dialog, notification_count, setup_fulgur_with_root, write_with_mtime,
+};
+use encoding_rs::UTF_8;
 use gpui_kit::component::input::RopeExt;
 use gpui_kit::{Entity, EntityInputHandler, Pixels, TestAppContext, VisualTestContext, point, px};
 use std::fmt::Write as _;
@@ -93,6 +100,8 @@ fn appended(text: &str, offset_before: u64) -> LogTailChunk {
             identity: None,
         },
         reset: false,
+        modified: None,
+        more_pending: false,
     }
 }
 
@@ -196,6 +205,8 @@ fn test_reset_chunk_replaces_buffer(cx: &mut TestAppContext) {
                     identity: None,
                 },
                 reset: true,
+                modified: None,
+                more_pending: false,
             };
             this.apply_log_tail_chunk(tab_id, &chunk, window, cx);
         });
@@ -253,7 +264,7 @@ fn test_watch_event_on_log_tab_neither_reloads_nor_conflicts(cx: &mut TestAppCon
     visual_cx.update(|_, cx| {
         let this = fulgur.read(cx);
         assert!(this.file_watch_state.open_conflict_dialogs.is_empty());
-        assert!(!this.file_watch_state.pending_conflicts.contains_key(&path));
+        assert!(!this.file_watch_state.pending_conflicts.contains(&path));
     });
 }
 
@@ -637,4 +648,245 @@ fn test_paused_follow_keeps_the_viewport_in_place(cx: &mut TestAppContext) {
         offset, parked,
         "a paused log must not move under the reader"
     );
+}
+
+#[gpui_kit::test]
+fn test_save_after_leaving_log_view_does_not_see_tailed_appends_as_a_conflict(
+    cx: &mut TestAppContext,
+) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    let (dir, tab_id) = setup_log_tab(&fulgur, &mut visual_cx, "line1\n");
+    let path = dir.path().join("tail.log");
+    let opened_version = write_with_mtime(&path, "line1\n", 1_000);
+    visual_cx.update(|_, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.stop_file_watcher();
+            this.update_editor_tab(tab_id, cx, |editor_tab, _| {
+                editor_tab.file_last_modified = Some(opened_version);
+            });
+        });
+    });
+    write_with_mtime(&path, "line1\nline2\n", 2_000);
+    let chunk = read_new_log_bytes(
+        &path,
+        LogFilePosition {
+            byte_offset: 6,
+            identity: None,
+        },
+        UTF_8,
+    )
+    .expect("the appended bytes should be readable");
+
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.apply_log_tail_chunk(tab_id, &chunk, window, cx);
+            this.deactivate_log_view(tab_id, cx);
+            let content = this
+                .editor_tab(tab_id, cx)
+                .expect("editor tab")
+                .content
+                .clone();
+            content.update(cx, |state, cx| {
+                replace_editor_text(state, "edited\n", window, cx);
+            });
+            this.save_file(window, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+
+    assert!(!has_active_dialog(&mut visual_cx));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("log file should exist"),
+        "edited\n"
+    );
+}
+
+/// Return the byte length one past the large-file threshold.
+///
+/// ### Returns
+/// - `usize`: The smallest buffer length that is a large file
+fn past_large_file_threshold() -> usize {
+    usize::try_from(LARGE_FILE_THRESHOLD_BYTES).expect("threshold fits in usize") + 1
+}
+
+/// Read whether an editor tab is in large-file mode.
+///
+/// ### Arguments
+/// - `fulgur`: The window entity under test
+/// - `visual_cx`: The visual test context
+/// - `tab_id`: The tab to read
+///
+/// ### Returns
+/// - `bool`: `true` when the tab is in large-file mode
+fn is_large_file_tab(
+    fulgur: &Entity<Fulgur>,
+    visual_cx: &mut VisualTestContext,
+    tab_id: TabId,
+) -> bool {
+    visual_cx.update(|_, cx| {
+        fulgur
+            .read(cx)
+            .editor_tab(tab_id, cx)
+            .expect("editor tab")
+            .large_file
+    })
+}
+
+#[gpui_kit::test]
+fn test_tail_append_past_the_threshold_enters_large_file_mode(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    let (_dir, tab_id) = setup_log_tab(&fulgur, &mut visual_cx, "line1\n");
+    let appended_text = "x".repeat(past_large_file_threshold() - 6);
+
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.apply_log_tail_chunk(tab_id, &appended(&appended_text, 6), window, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+
+    assert!(
+        is_large_file_tab(&fulgur, &mut visual_cx, tab_id),
+        "a log growing past the threshold must switch to large-file mode"
+    );
+    let (text, modified) = read_tab(&fulgur, &mut visual_cx, tab_id);
+    assert_eq!(text.len(), past_large_file_threshold());
+    assert!(!modified, "a tail write must not dirty the tab");
+}
+
+#[gpui_kit::test]
+fn test_tail_reset_past_the_threshold_enters_large_file_mode(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    let (_dir, tab_id) = setup_log_tab(&fulgur, &mut visual_cx, "old\n");
+    let replacement = "x".repeat(past_large_file_threshold());
+
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            let chunk = LogTailChunk {
+                text: replacement.clone(),
+                position: LogFilePosition {
+                    byte_offset: replacement.len() as u64,
+                    identity: None,
+                },
+                reset: true,
+                modified: None,
+                more_pending: false,
+            };
+            this.apply_log_tail_chunk(tab_id, &chunk, window, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+
+    assert!(
+        is_large_file_tab(&fulgur, &mut visual_cx, tab_id),
+        "a reread past the threshold must switch to large-file mode"
+    );
+    let (text, modified) = read_tab(&fulgur, &mut visual_cx, tab_id);
+    assert_eq!(text.len(), past_large_file_threshold());
+    assert!(!modified);
+}
+
+#[gpui_kit::test]
+fn test_tail_append_below_the_threshold_keeps_normal_mode(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    let (_dir, tab_id) = setup_log_tab(&fulgur, &mut visual_cx, "line1\n");
+
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.apply_log_tail_chunk(tab_id, &appended("line2\n", 6), window, cx);
+        });
+    });
+
+    assert!(!is_large_file_tab(&fulgur, &mut visual_cx, tab_id));
+}
+
+#[gpui_kit::test]
+fn test_capped_tail_chunk_does_not_adopt_the_disk_version(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    let (_dir, tab_id) = setup_log_tab(&fulgur, &mut visual_cx, "line1\n");
+    let opened_version = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let grown_version = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
+
+    let last_modified = visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.update_editor_tab(tab_id, cx, |editor_tab, _| {
+                editor_tab.file_last_modified = Some(opened_version);
+            });
+            let mut chunk = appended("line2\n", 6);
+            chunk.modified = Some(grown_version);
+            chunk.more_pending = true;
+            this.apply_log_tail_chunk(tab_id, &chunk, window, cx);
+            this.editor_tab(tab_id, cx)
+                .expect("editor tab")
+                .file_last_modified
+        })
+    });
+
+    assert_eq!(
+        last_modified,
+        Some(opened_version),
+        "a buffer holding only a prefix of the file must not claim its version"
+    );
+}
+
+#[test]
+fn test_read_new_log_bytes_caps_one_read_and_resumes_from_its_end() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("backlog.log");
+    let cap = usize::try_from(MAX_TAIL_READ_BYTES).expect("cap fits in usize");
+    std::fs::write(&path, "x".repeat(cap + 10)).expect("write log file");
+    let start = LogFilePosition {
+        byte_offset: 0,
+        identity: None,
+    };
+
+    let first = read_new_log_bytes(&path, start, UTF_8).expect("first read");
+    assert_eq!(first.text.len(), cap);
+    assert_eq!(first.position.byte_offset, MAX_TAIL_READ_BYTES);
+    assert!(first.more_pending, "a capped read must ask for another");
+
+    let second = read_new_log_bytes(&path, first.position, UTF_8).expect("second read");
+    assert_eq!(second.text, "x".repeat(10));
+    assert_eq!(second.position.byte_offset, MAX_TAIL_READ_BYTES + 10);
+    assert!(!second.more_pending);
+}
+
+#[gpui_kit::test]
+fn test_crlf_log_resumes_without_a_reread_and_tails_in_buffer_form(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("windows.log");
+    std::fs::write(&path, "line1\r\n").expect("write log file");
+
+    let tab_id = visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            let tab = this.tabs.first().expect("expected one tab").clone();
+            let tab_id = tab.update(cx, |tab, cx| {
+                let editor_tab = tab.as_editor_mut().expect("editor tab");
+                editor_tab.location = TabLocation::Local(path.clone());
+                editor_tab.content.update(cx, |state, cx| {
+                    state.set_value("line1\n", window, cx);
+                });
+                editor_tab.adopt_line_ending(LineEnding::Crlf);
+                editor_tab.set_original_content_from_str("line1\n");
+                editor_tab.modified = false;
+                editor_tab.id
+            });
+            this.activate_log_view(tab_id, window, cx);
+            this.stop_log_poll_task(tab_id);
+            let state = this.log_tail_state.get(&tab_id).expect("tail state");
+            assert!(
+                !state.reseed_pending,
+                "a CRLF buffer in buffer form matches its file"
+            );
+            assert_eq!(state.byte_offset, 7);
+            this.apply_log_tail_chunk(tab_id, &appended("line2\r\n", 7), window, cx);
+            tab_id
+        })
+    });
+    visual_cx.run_until_parked();
+
+    let (text, modified) = read_tab(&fulgur, &mut visual_cx, tab_id);
+    assert_eq!(text, "line1\nline2\n");
+    assert!(!modified, "a tail write must not dirty the tab");
 }

@@ -1,154 +1,245 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
+use anyhow::{Context, ensure};
 use semver::Version;
-use serde::Deserialize;
-use url::Url;
 
-const GITHUB_API_URL: &str = "https://api.github.com/repos/donghanee/fun-editor/releases/latest";
-const RELEASE_PAGE_HOST: &str = "github.com";
-const RELEASE_PAGE_PATH_PREFIX: &str = "/donghanee/fun-editor/releases/tag/";
+const RELEASES: &str = "https://github.com/donghanee/fun-editor/releases";
+const RELEASE_PREFIX: &str = "https://github.com/donghanee/fun-editor/releases/tag/";
 
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct GitHubRelease {
-    pub tag_name: String,
-    pub name: String,
-    pub body: Option<String>,
-    pub html_url: String,
-    pub published_at: String,
-    pub assets: Vec<ReleaseAsset>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckTrigger {
+    Automatic,
+    Manual,
 }
 
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-pub struct ReleaseAsset {
-    pub name: String,
-    pub browser_download_url: String,
-    pub size: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChannel {
+    GitHub,
+    MacAppStore,
+    MicrosoftStore,
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
-    pub current_version: String,
     pub latest_version: String,
-    pub is_newer: bool,
-    pub download_url: String,
-    pub release_notes: String,
+    pub channel: UpdateChannel,
 }
 
-/// Parse a version string into a Version struct
-///
-/// ### Arguments
-/// - `version_str`: The version string to parse
-///
-/// ### Returns
-/// - `Ok(Version)`: The parsed version
-/// - `Err(anyhow::Error)`: If the version string could not be parsed
-fn parse_version(version_str: &str) -> anyhow::Result<Version> {
-    let cleaned = version_str.trim_start_matches('v');
-    Version::parse(cleaned).map_err(std::convert::Into::into)
+#[cfg(target_os = "windows")]
+#[allow(
+    unsafe_code,
+    reason = "Win32 exposes the package identity size probe through a raw pointer"
+)]
+fn installation_channel() -> anyhow::Result<UpdateChannel> {
+    use windows::Win32::{
+        Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER},
+        Storage::Packaging::Appx::GetCurrentPackageFullName,
+    };
+    // MSIX and NSIS use the same executable. Probe the running process, not its path.
+    let mut length = 0;
+    // SAFETY: the size is writable and starts at zero. No output buffer is supplied.
+    match unsafe { GetCurrentPackageFullName(&raw mut length, None) } {
+        APPMODEL_ERROR_NO_PACKAGE => Ok(UpdateChannel::GitHub),
+        ERROR_INSUFFICIENT_BUFFER => Ok(UpdateChannel::MicrosoftStore),
+        error => anyhow::bail!("Could not identify Windows installation ({})", error.0),
+    }
 }
 
-/// Validate that a URL points to the canonical Fun Editor release page on GitHub
-///
-/// ### Arguments
-/// - `url`: The URL to validate
-///
-/// ### Returns
-/// - `true`: If the URL is a well-formed canonical Fun Editor release page URL
-/// - `false`: Otherwise
-#[must_use]
-pub fn is_valid_release_page_url(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-    if parsed.scheme() != "https" {
-        return false;
-    }
-    if parsed.host_str() != Some(RELEASE_PAGE_HOST) {
-        return false;
-    }
-    let Some(tag) = parsed.path().strip_prefix(RELEASE_PAGE_PATH_PREFIX) else {
-        return false;
-    };
-    let tag = tag.trim_end_matches('/');
-    if tag.is_empty() || tag.contains('/') {
-        return false;
-    }
-    let Some(rest) = tag.strip_prefix('v') else {
-        return false;
-    };
-    Version::parse(rest).is_ok()
-}
-
-/// Check for updates
-///
-/// ### Arguments
-/// - `current_version`: The current version of the application
-///
-/// ### Errors
-/// Returns an error if the HTTP request to the GitHub releases API fails, the
-/// response cannot be deserialized, or the current/latest version strings
-/// cannot be parsed as semver.
-///
-/// ### Returns
-/// - `Ok(Some(UpdateInfo))`: The update information if an update is available
-/// - `Ok(None)`: If no update is available
-/// - `Err(anyhow::Error)`: If the update check could not be performed
-pub fn check_for_updates(current_version: &str) -> anyhow::Result<Option<UpdateInfo>> {
-    let agent = ureq::Agent::new_with_config(
-        ureq::config::Config::builder()
-            .timeout_connect(Some(std::time::Duration::from_secs(5)))
-            .timeout_global(Some(std::time::Duration::from_secs(10)))
-            .build(),
-    );
-    let mut response = agent
-        .get(GITHUB_API_URL)
-        .header("User-Agent", "Fun Editor")
-        .call()?;
-    if response.status() != 200 {
-        return Err(anyhow::anyhow!("GitHub API error: {}", response.status()));
-    }
-    let release: GitHubRelease = response.body_mut().read_json()?;
-    let current = parse_version(current_version)?;
-    let latest = parse_version(&release.tag_name)?;
-    if latest > current {
-        log::info!("New version available: {current} -> {latest}");
-        let download_url = release_page_url(&release)?;
-        Ok(Some(UpdateInfo {
-            current_version: current.to_string(),
-            latest_version: latest.to_string(),
-            is_newer: true,
-            download_url,
-            release_notes: release.body.unwrap_or_default(),
-        }))
+#[cfg(not(target_os = "windows"))]
+const fn installation_channel() -> UpdateChannel {
+    if cfg!(all(target_os = "macos", feature = "mac-app-store")) {
+        UpdateChannel::MacAppStore
     } else {
-        log::info!("Already on latest version: {current}");
-        Ok(None)
+        UpdateChannel::GitHub
     }
 }
 
-/// Extract and validate the GitHub release page URL for a release
-///
-/// ### Arguments
-/// - `release`: The release information returned by the GitHub API
-///
-/// ### Returns
-/// - `Ok(String)`: The validated release page URL
-/// - `Err(anyhow::Error)`: If the URL fails the canonical-form check
-fn release_page_url(release: &GitHubRelease) -> anyhow::Result<String> {
-    if !is_valid_release_page_url(&release.html_url) {
-        return Err(anyhow::anyhow!(
-            "Release html_url is not a canonical Fun Editor release page: {}",
-            release.html_url
-        ));
+fn parse_version(value: &str) -> anyhow::Result<Version> {
+    Ok(Version::parse(value.strip_prefix('v').unwrap_or(value))?)
+}
+
+fn release_version(location: &str) -> anyhow::Result<Version> {
+    let tag = location
+        .strip_prefix(RELEASE_PREFIX)
+        .and_then(|tag| tag.strip_prefix('v'))
+        .context("Unexpected release location")?;
+    Ok(Version::parse(tag.strip_suffix('/').unwrap_or(tag))?)
+}
+
+fn update_from_location(
+    current: &str,
+    location: &str,
+    channel: UpdateChannel,
+) -> anyhow::Result<Option<UpdateInfo>> {
+    let latest = release_version(location)?;
+    let installed = parse_version(current)?;
+    if !latest.pre.is_empty()
+        || !latest.build.is_empty()
+        || !latest.cmp_precedence(&installed).is_gt()
+    {
+        return Ok(None);
     }
-    Ok(release.html_url.clone())
+    Ok(Some(UpdateInfo {
+        latest_version: latest.to_string(),
+        channel,
+    }))
+}
+
+/// Ask GitHub for its latest stable tag without API credentials or release assets.
+/// The caller runs this blocking request on a background executor.
+///
+/// # Errors
+/// Returns an error for network failures, unknown packages or unexpected release metadata.
+pub fn check_for_updates(current_version: &str) -> anyhow::Result<Option<UpdateInfo>> {
+    #[cfg(target_os = "windows")]
+    let channel = installation_channel()?;
+    #[cfg(not(target_os = "windows"))]
+    let channel = installation_channel();
+    let agent = super::http_agent::update_agent();
+    let response = agent
+        .head(format!("{RELEASES}/latest"))
+        .header("User-Agent", "Fun-Editor")
+        .call()?;
+    ensure!(
+        response.status().is_redirection(),
+        "No GitHub release redirect"
+    );
+    let location = response
+        .headers()
+        .get("Location")
+        .context("Missing release location")?
+        .to_str()?;
+    update_from_location(current_version, location, channel)
+}
+
+fn github_url(version: &str, os: &str, arch: &str) -> String {
+    let suffix = match (os, arch) {
+        ("macos", "aarch64") => "macos-arm64.dmg",
+        ("windows", "x86_64") => "windows-x64-setup.exe",
+        _ => return format!("{RELEASE_PREFIX}v{version}"),
+    };
+    format!("{RELEASES}/download/v{version}/Fun-Editor-{version}-{suffix}")
+}
+
+impl UpdateInfo {
+    /// Construct links locally. Never pass a server-supplied URL to the OS.
+    pub(crate) fn links(&self) -> anyhow::Result<(String, String)> {
+        let version = Version::parse(&self.latest_version)?;
+        ensure!(
+            version.pre.is_empty() && version.build.is_empty(),
+            "Expected a stable release"
+        );
+        Ok(match self.channel {
+            UpdateChannel::GitHub => (
+                github_url(
+                    &self.latest_version,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                ),
+                format!("{RELEASE_PREFIX}v{version}"),
+            ),
+            UpdateChannel::MacAppStore => (
+                "macappstores://apps.apple.com/app/id6842496919".into(),
+                "https://apps.apple.com/app/id6842496919".into(),
+            ),
+            UpdateChannel::MicrosoftStore => (
+                "ms-windows-store://pdp/?ProductId=9P9NVZL3VNFC".into(),
+                "https://apps.microsoft.com/detail/9P9NVZL3VNFC".into(),
+            ),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_release_page_url, parse_version};
+    use super::*;
+
+    fn is_valid_release_page_url(url: &str) -> bool {
+        release_version(url).is_ok()
+    }
+
+    #[test]
+    fn stable_version_comparison_handles_equal_older_and_prerelease_versions() {
+        for (installed, tag, available) in [
+            ("0.4.0", "v0.4.0", false),
+            ("0.5.0", "v0.4.0", false),
+            ("0.4.0-beta.1", "v0.4.0", true),
+            ("0.4.0+local", "v0.4.0", false),
+            ("0.4.0", "v0.4.1-rc.1", false),
+            ("0.4.0", "v0.4.1+nightly", false),
+            ("0.9.0", "v0.10.0", true),
+        ] {
+            let result = update_from_location(
+                installed,
+                &format!("{RELEASE_PREFIX}{tag}"),
+                UpdateChannel::GitHub,
+            )
+            .unwrap();
+            assert_eq!(result.is_some(), available, "{installed} vs {tag}");
+        }
+    }
+
+    #[test]
+    fn only_exact_release_tags_are_accepted() {
+        for url in [
+            "https://github.com/donghanee/fun-editor/releases/tag/v1.2.3?redirect=evil",
+            "https://github.com/donghanee/fun-editor/releases/tag/v1.2.3#fragment",
+            "https://github.com/donghanee/fun-editor/releases/tag/v1.2.3//",
+            "https://github.com:80/donghanee/fun-editor/releases/tag/v1.2.3",
+            "https://user@github.com/donghanee/fun-editor/releases/tag/v1.2.3",
+        ] {
+            assert!(release_version(url).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_downloads_are_pinned_to_the_checked_release_and_cpu() {
+        let root =
+            "https://github.com/donghanee/fun-editor/releases/download/v0.5.1/Fun-Editor-0.5.1";
+        assert_eq!(
+            github_url("0.5.1", "macos", "aarch64"),
+            format!("{root}-macos-arm64.dmg")
+        );
+        assert_eq!(
+            github_url("0.5.1", "windows", "x86_64"),
+            format!("{root}-windows-x64-setup.exe")
+        );
+        assert_eq!(
+            github_url("0.5.1", "linux", "x86_64"),
+            format!("{RELEASE_PREFIX}v0.5.1")
+        );
+        assert_eq!(
+            github_url("0.5.1", "macos", "x86_64"),
+            format!("{RELEASE_PREFIX}v0.5.1")
+        );
+    }
+
+    #[test]
+    fn store_destinations_never_point_to_installers() {
+        for (channel, scheme, product) in [
+            (UpdateChannel::MacAppStore, "macappstores://", "6842496919"),
+            (
+                UpdateChannel::MicrosoftStore,
+                "ms-windows-store://",
+                "9P9NVZL3VNFC",
+            ),
+        ] {
+            let update = update_from_location("0.4.0", &format!("{RELEASE_PREFIX}v0.5.1"), channel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(update.latest_version, "0.5.1");
+            let (primary, fallback) = update.links().unwrap();
+            assert!(primary.starts_with(scheme) && primary.contains(product));
+            assert!(fallback.starts_with("https://apps.") && fallback.contains(product));
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit live check of the public GitHub release redirect"]
+    fn live_public_release() {
+        let update = check_for_updates("0.0.0").unwrap().unwrap();
+        println!("Found {} via {:?}", update.latest_version, update.channel);
+        assert!(check_for_updates(&update.latest_version).unwrap().is_none());
+    }
 
     #[test]
     fn test_parse_version_with_v_prefix() {
@@ -204,12 +295,7 @@ mod tests {
 
     #[test]
     fn test_parse_version_multiple_v_prefixes() {
-        let result = parse_version("vv1.2.3");
-        assert!(result.is_ok());
-        let version = result.unwrap();
-        assert_eq!(version.major, 1);
-        assert_eq!(version.minor, 2);
-        assert_eq!(version.patch, 3);
+        assert!(parse_version("vv1.2.3").is_err());
     }
 
     #[test]

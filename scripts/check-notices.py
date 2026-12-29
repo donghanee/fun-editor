@@ -5,7 +5,7 @@ import re
 import subprocess
 import tomllib
 
-UPSTREAM = "50910d90d9d023749b3ce5123ad1834139c34c6e"
+UPSTREAM = "052bf5cfbffe1258d18cfe7f1f5eae4ea1ff5edd"
 ROOT = Path(__file__).resolve().parents[1]
 
 

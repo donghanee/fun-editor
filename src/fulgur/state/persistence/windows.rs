@@ -68,6 +68,16 @@ impl WindowsState {
         Ok(path)
     }
 
+    /// Whether another Fun Editor process owns the session database at its default location
+    ///
+    /// ### Returns
+    /// - `true`: Another process holds the session lock
+    /// - `false`: Nobody holds it, or its path or lock could not be checked
+    #[must_use]
+    pub fn is_session_owned_by_another_process() -> bool {
+        Self::state_file_path().is_ok_and(|path| StateDb::is_owned_by_another_process(&path))
+    }
+
     /// Get the path to the legacy JSON state document
     ///
     /// ### Returns
@@ -155,6 +165,21 @@ impl WindowsState {
                 Err(e) => log::warn!("Failed to resolve the legacy state document path: {e}"),
             }
         }
+        Self::load_from_db(db)
+    }
+
+    /// Load the session stored in an open database and claim its windows for this process
+    ///
+    /// ### Arguments
+    /// - `db`: The open session-state database
+    ///
+    /// ### Errors
+    /// - Returns an error if the session cannot be read or its windows cannot be claimed.
+    ///
+    /// ### Returns
+    /// - `Ok((WindowsState, StateDb))`: The restored session and the same database
+    /// - `Err(anyhow::Error)`: If the session could not be restored
+    pub fn load_from_db(mut db: StateDb) -> anyhow::Result<(Self, StateDb)> {
         let state = db.load()?;
         #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
         for path in state
@@ -211,6 +236,7 @@ mod tests {
             share: None,
             encoding: None,
             lossy_decode: false,
+            line_ending: None,
         }
     }
 
@@ -245,6 +271,43 @@ mod tests {
             corrupt_contents,
             "the failed database must remain untouched for recovery"
         );
+    }
+
+    #[test]
+    fn a_database_owned_by_another_process_is_not_shared() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.db");
+        WindowsState {
+            windows: vec![WindowState {
+                window_id: 1,
+                tabs: vec![file_tab_state(0, "a.rs", "fulgur_state_a.rs", None, None)],
+                active_tab_index: Some(0),
+                window_bounds: SerializedWindowBounds::default(),
+            }],
+        }
+        .save_to_path(&path)
+        .unwrap();
+
+        assert!(!crate::fulgur::state::db::StateDb::is_owned_by_another_process(&path));
+        let owner = crate::fulgur::state::db::StateDb::open_or_fallback(&path).unwrap();
+        assert!(!owner.is_ephemeral());
+        assert!(crate::fulgur::state::db::StateDb::is_owned_by_another_process(&path));
+        let second = crate::fulgur::state::db::StateDb::open_or_fallback(&path).unwrap();
+
+        // The second process must neither restore nor claim the owner's windows.
+        assert!(second.is_ephemeral());
+        assert!(
+            second
+                .fallback_error()
+                .is_some_and(|error| error.contains("another Fun Editor process"))
+        );
+        assert!(second.load().unwrap().windows.is_empty());
+
+        drop(owner);
+        assert!(!crate::fulgur::state::db::StateDb::is_owned_by_another_process(&path));
+        let next_launch = crate::fulgur::state::db::StateDb::open_or_fallback(&path).unwrap();
+        assert!(!next_launch.is_ephemeral());
+        assert_eq!(next_launch.load().unwrap().windows.len(), 1);
     }
 
     #[test]
@@ -313,6 +376,7 @@ mod tests {
                         share: None,
                         encoding: None,
                         lossy_decode: false,
+                        line_ending: None,
                     }],
                     active_tab_index: Some(0),
                     window_bounds: SerializedWindowBounds {

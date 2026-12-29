@@ -1,12 +1,13 @@
 use super::actions::MatchStep;
+use super::field::render_field;
 use super::{SearchBar, search_bar_button_factory, search_bar_toggle_button_factory};
 use crate::fulgur::ui::{
-    components_utils::{CORNERS_SIZE, LINE_HEIGHT, SEARCH_BAR_HEIGHT, TEXT_SIZE},
+    components_utils::{LINE_HEIGHT, SEARCH_BAR_HEIGHT, bar_close_section},
     icons::CustomIcon,
 };
 use gpui_kit::component::{
-    ActiveTheme, StyledExt,
-    input::{Escape, Input},
+    ActiveTheme,
+    input::{Enter, Escape},
 };
 use gpui_kit::{
     Context, Div, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div,
@@ -37,7 +38,7 @@ impl Render for SearchBar {
             .on_action(cx.listener(|this, _: &Escape, _window, cx| this.close(cx)))
             .child(self.render_search_input_section(cx))
             .child(self.render_search_navigation_section(cx))
-            .when(self.active_editor_is_editable(cx), |this| {
+            .when(self.editor_is_editable(cx), |this| {
                 this.child(self.render_replace_section(cx))
             })
             .child(Self::render_search_close_button(cx))
@@ -63,21 +64,17 @@ impl SearchBar {
             .bg(cx.theme().background)
             .text_color(cx.theme().muted_foreground)
             .child(
-                Input::new(&self.search_input)
-                    .id("search-input")
-                    .appearance(false)
-                    .bordered(false)
-                    .flex_1()
-                    .text_size(TEXT_SIZE)
-                    .line_height(LINE_HEIGHT)
-                    .m_0()
-                    .py_0()
-                    .pl_2()
-                    .pr_0()
-                    .h(SEARCH_BAR_HEIGHT)
-                    .corner_radii(CORNERS_SIZE)
-                    .text_color(cx.theme().muted_foreground)
-                    .bg(cx.theme().background),
+                render_field("search-input", &self.search_input, cx).capture_action(cx.listener(
+                    |this, enter: &Enter, _window, cx| {
+                        cx.stop_propagation();
+                        let step = if enter.shift {
+                            MatchStep::Previous
+                        } else {
+                            MatchStep::Next
+                        };
+                        this.step_match(step, cx);
+                    },
+                )),
             )
             .child(
                 div()
@@ -104,8 +101,7 @@ impl SearchBar {
                         .line_height(LINE_HEIGHT)
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.match_case = !this.match_case;
-                            let content = this.active_editor_content(cx);
-                            this.perform_search(content, cx);
+                            this.perform_search(cx);
                         })),
                     )
                     .child(
@@ -121,8 +117,7 @@ impl SearchBar {
                         .line_height(LINE_HEIGHT)
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.match_whole_word = !this.match_whole_word;
-                            let content = this.active_editor_content(cx);
-                            this.perform_search(content, cx);
+                            this.perform_search(cx);
                         })),
                     ),
             )
@@ -162,8 +157,7 @@ impl SearchBar {
                     cx.theme().border,
                 )
                 .on_click(cx.listener(|this, _, _window, cx| {
-                    let content = this.active_editor_content(cx);
-                    this.step_match(MatchStep::Previous, content, cx);
+                    this.step_match(MatchStep::Previous, cx);
                 })),
             )
             .child(
@@ -174,8 +168,7 @@ impl SearchBar {
                     cx.theme().tab_bar,
                 )
                 .on_click(cx.listener(|this, _, _window, cx| {
-                    let content = this.active_editor_content(cx);
-                    this.step_match(MatchStep::Next, content, cx);
+                    this.step_match(MatchStep::Next, cx);
                 })),
             )
     }
@@ -200,20 +193,8 @@ impl SearchBar {
             .border_l_1()
             .border_color(cx.theme().border)
             .child(
-                Input::new(&self.replace_input)
-                    .id("replace-input")
-                    .appearance(false)
-                    .bordered(false)
-                    .flex_1()
-                    .text_size(TEXT_SIZE)
-                    .line_height(LINE_HEIGHT)
-                    .m_0()
-                    .py_0()
-                    .px_2()
-                    .h(SEARCH_BAR_HEIGHT)
-                    .corner_radii(CORNERS_SIZE)
-                    .text_color(cx.theme().muted_foreground)
-                    .bg(cx.theme().background),
+                render_field("replace-input", &self.replace_input, cx)
+                    .capture_action(|_: &Enter, _window, cx| cx.stop_propagation()),
             )
             .child(
                 div()
@@ -234,8 +215,7 @@ impl SearchBar {
                             cx.theme().border,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            let content = this.active_editor_content(cx);
-                            this.replace_current(content, window, cx);
+                            this.replace_current(window, cx);
                         })),
                     )
                     .child(
@@ -246,8 +226,7 @@ impl SearchBar {
                             cx.theme().border,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            let content = this.active_editor_content(cx);
-                            this.replace_all(content, window, cx);
+                            this.replace_all(window, cx);
                         })),
                     ),
             )
@@ -261,23 +240,13 @@ impl SearchBar {
     /// ### Returns
     /// - `Div`: The rendered close button element
     fn render_search_close_button(cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .p_0()
-            .m_0()
-            .border_l_1()
-            .border_color(cx.theme().border)
-            .child(
-                search_bar_button_factory(
-                    "close-search-button",
-                    "Close",
-                    CustomIcon::Close,
-                    cx.theme().border,
-                )
+        let border = cx.theme().border;
+        bar_close_section(
+            search_bar_button_factory("close-search-button", "Close", CustomIcon::Close, border)
                 .on_click(cx.listener(|this, _, _window, cx| {
                     this.close(cx);
                 })),
-            )
+            border,
+        )
     }
 }

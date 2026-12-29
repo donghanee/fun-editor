@@ -1,5 +1,5 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
-use super::begin::{InitialSyncOutcome, initial_synchronization, queue_pending_shares};
+use super::begin::{InitialSyncOutcome, queue_pending_shares};
 use super::error::SynchronizationStatus;
 use super::limits::store_server_max_file_size;
 use super::version::{
@@ -9,7 +9,9 @@ use super::version::{
 use crate::fulgur::settings::ServerProfile;
 use crate::fulgur::shared_state::{AppNotification, SyncState};
 use crate::fulgur::sync::share::rejected_share_notification;
-use crate::fulgur::sync::sse::{SSE_WORKER_JOIN_TIMEOUT, SseAgents, SseShareState, connect_sse};
+use crate::fulgur::sync::sse::{
+    InitialSyncStage, SSE_WORKER_JOIN_TIMEOUT, SseAgents, connect_sse_after_initial_sync,
+};
 use crate::fulgur::utils::crypto_helper::load_device_api_key_from_keychain;
 use crate::fulgur::utils::worker::{Worker, WorkerHooks};
 use gpui_kit::component::notification::NotificationType;
@@ -41,10 +43,7 @@ pub fn begin_synchronization(
         return;
     }
     let shared = cx.global::<crate::fulgur::shared_state::SharedAppState>();
-    if shared
-        .sync_initialized
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
+    if shared.sync_initialized.replace(true) {
         log::debug!("Sync already initialized by another window");
         return;
     }
@@ -143,66 +142,35 @@ fn run_profile_bootstrap(
         );
         return;
     }
-    match initial_synchronization(
-        profile,
-        &sync_state.token_state,
-        http_agent,
-        &sync_state.pending_ack_share_ids,
-    ) {
-        Ok(outcome) => {
-            log::info!("Profile '{}': connected to sync server", profile.name);
-            set_sync_server_connection_status(
-                &sync_state.connection_status,
-                SynchronizationStatus::Connected,
-            );
-            let (_, notifications) = apply_initial_sync_outcome(sync_state, &profile.name, outcome);
-            for notification in notifications {
-                sync_state.notify(notification);
-            }
-            if let (Some(tx), Some(hooks)) = (sse_tx, sse_worker_hooks) {
-                log::info!(
-                    "Profile '{}': starting SSE connection for real-time updates",
-                    profile.name
-                );
-                let agents = SseAgents {
-                    rest: Arc::clone(http_agent),
-                    stream: Arc::clone(sse_http_agent),
-                };
-                let share_state = SseShareState {
-                    pending_shared_files: Arc::clone(&sync_state.pending_shared_files),
-                    pending_ack_share_ids: Arc::clone(&sync_state.pending_ack_share_ids),
-                    max_file_size_bytes: Arc::clone(&sync_state.max_file_size_bytes),
-                    server_version: Arc::clone(&sync_state.server_version),
-                    notification_tx: sync_state.notification_tx.clone(),
-                };
-                if let Err(e) = connect_sse(
-                    profile,
-                    tx,
-                    &hooks,
-                    sync_state.connection_status.clone(),
-                    &sync_state.token_state,
-                    &agents,
-                    &share_state,
-                ) {
-                    log::error!("Profile '{}': failed to start SSE: {e}", profile.name);
-                }
-            } else {
-                log::warn!(
-                    "Profile '{}': SSE channels not available, skipping SSE start",
-                    profile.name
-                );
-            }
-        }
-        Err(e) => {
-            log::error!(
-                "Profile '{}': initial synchronization failed: {e}",
-                profile.name
-            );
-            set_sync_server_connection_status(
-                &sync_state.connection_status,
-                SynchronizationStatus::Disconnected,
-            );
-        }
+    let (Some(tx), Some(hooks)) = (sse_tx, sse_worker_hooks) else {
+        log::warn!(
+            "Profile '{}': SSE channels not available, not connecting",
+            profile.name
+        );
+        set_sync_server_connection_status(
+            &sync_state.connection_status,
+            SynchronizationStatus::Disconnected,
+        );
+        return;
+    };
+    log::info!(
+        "Profile '{}': starting the sync worker for real-time updates",
+        profile.name
+    );
+    let agents = SseAgents {
+        rest: Arc::clone(http_agent),
+        stream: Arc::clone(sse_http_agent),
+    };
+    let initial_sync = InitialSyncStage {
+        sync_state: Arc::clone(sync_state),
+        first_attempt_tx: None,
+    };
+    if let Err(e) = connect_sse_after_initial_sync(profile, tx, &hooks, &agents, initial_sync) {
+        log::error!("Profile '{}': failed to start SSE: {e}", profile.name);
+        set_sync_server_connection_status(
+            &sync_state.connection_status,
+            SynchronizationStatus::from_error(&e),
+        );
     }
 }
 
@@ -316,7 +284,6 @@ pub fn record_server_min_fulgur_version(
 /// Store the connected Fulgurant version and decide whether it is too old for
 /// the version of Fulgurant this Fulgur build is best paired with.
 ///
-///
 /// ### Arguments
 /// - `slot`: Per-profile storage for the connected Fulgurant version (`server_version`).
 /// - `profile_name`: Profile name used in the notification text.
@@ -330,20 +297,47 @@ pub fn record_fulgurant_version(
     profile_name: &str,
     fulgurant_version: Option<String>,
 ) -> Option<AppNotification> {
+    record_fulgurant_version_against(
+        slot,
+        profile_name,
+        fulgurant_version,
+        RECOMMENDED_FULGURANT_VERSION,
+    )
+}
+
+/// Store the connected Fulgurant version and judge it against an explicit
+/// recommended version, so tests do not depend on the value of
+/// `RECOMMENDED_FULGURANT_VERSION`.
+///
+/// ### Arguments
+/// - `slot`: Per-profile storage for the connected Fulgurant version (`server_version`).
+/// - `profile_name`: Profile name used in the notification text.
+/// - `fulgurant_version`: The Fulgurant version advertised by the server, if any.
+/// - `recommended`: The Fulgurant version this Fulgur build is best paired with.
+///
+/// ### Returns
+/// - `Some(AppNotification)`: An "update Fulgurant" notification.
+/// - `None`: The connected Fulgurant is recent enough.
+fn record_fulgurant_version_against(
+    slot: &Arc<Mutex<Option<String>>>,
+    profile_name: &str,
+    fulgurant_version: Option<String>,
+    recommended: &str,
+) -> Option<AppNotification> {
     let effective = fulgurant_version
         .as_deref()
         .unwrap_or(FULGURANT_VERSION_WITHOUT_HEADER);
-    let notification = if compare_required_version(effective, RECOMMENDED_FULGURANT_VERSION)
+    let notification = if compare_required_version(effective, recommended)
         == VersionCompatibility::UpdateRequired
     {
         Some(AppNotification::background(
             NotificationType::Warning,
             crate::fulgur::i18n::format(
                 format_args!(
-                    "{profile_name}: Fun Editor works best with Fulgurant v{RECOMMENDED_FULGURANT_VERSION} or newer (this server runs v{effective}). Please update Fulgurant."
+                    "{profile_name}: Fun Editor works best with Fulgurant v{recommended} or newer (this server runs v{effective}). Please update Fulgurant."
                 ),
                 format_args!(
-                    "{profile_name}: Fun Editor는 Fulgurant v{RECOMMENDED_FULGURANT_VERSION} 이상을 권장합니다. 서버의 현재 버전은 v{effective}입니다. Fulgurant를 업데이트하세요."
+                    "{profile_name}: Fun Editor는 Fulgurant v{recommended} 이상을 권장합니다. 서버의 현재 버전은 v{effective}입니다. Fulgurant를 업데이트하세요."
                 ),
             ),
         ))
@@ -377,6 +371,12 @@ mod tests {
 
     const PROFILE: &str = "Work";
     const CURRENT_FULGUR: &str = env!("CARGO_PKG_VERSION");
+    /// Fixed recommended version for the gap tests: shifting the real
+    /// `RECOMMENDED_FULGURANT_VERSION` down fails once its minor is below 3.
+    const TEST_RECOMMENDED_FULGURANT: &str = "1.4.0";
+    /// Oldest possible version, an update is required against any realistic
+    /// recommended version (always at least the 0.8 supported minimum).
+    const OLDEST_FULGURANT: &str = "0.0.0";
 
     fn slot(value: Option<&str>) -> Arc<Mutex<Option<String>>> {
         Arc::new(Mutex::new(value.map(str::to_string)))
@@ -467,23 +467,34 @@ mod tests {
 
     #[test]
     fn fulgurant_within_the_recommended_gap_does_not_notify() {
-        let version = shift_minor(RECOMMENDED_FULGURANT_VERSION, -1);
+        let version = shift_minor(TEST_RECOMMENDED_FULGURANT, -1);
         let slot = slot(None);
-        assert!(record_fulgurant_version(&slot, PROFILE, Some(version.clone())).is_none());
+        let notification = record_fulgurant_version_against(
+            &slot,
+            PROFILE,
+            Some(version.clone()),
+            TEST_RECOMMENDED_FULGURANT,
+        );
+        assert!(notification.is_none());
         assert_eq!(stored(&slot), Some(version));
     }
 
     #[test]
     fn fulgurant_three_minors_behind_requires_a_fulgurant_update() {
-        let version = shift_minor(RECOMMENDED_FULGURANT_VERSION, -3);
+        let version = shift_minor(TEST_RECOMMENDED_FULGURANT, -3);
         let slot = slot(None);
-        let notification = record_fulgurant_version(&slot, PROFILE, Some(version.clone()))
-            .expect("a required update notifies");
+        let notification = record_fulgurant_version_against(
+            &slot,
+            PROFILE,
+            Some(version.clone()),
+            TEST_RECOMMENDED_FULGURANT,
+        )
+        .expect("a required update notifies");
         assert_background_warning(
             &notification,
             &[
                 PROFILE,
-                &format!("v{RECOMMENDED_FULGURANT_VERSION}"),
+                &format!("v{TEST_RECOMMENDED_FULGURANT}"),
                 &format!("v{version}"),
                 "update Fulgurant",
             ],
@@ -518,7 +529,7 @@ mod tests {
             &server_version_slot,
             PROFILE,
             Some(shift_minor(CURRENT_FULGUR, 3)),
-            Some(shift_minor(RECOMMENDED_FULGURANT_VERSION, -3)),
+            Some(OLDEST_FULGURANT.to_string()),
         );
         assert_eq!(notifications.len(), 2);
         assert_background_warning(&notifications[0], &["update Fun Editor."]);

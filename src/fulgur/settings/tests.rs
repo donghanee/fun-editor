@@ -2,8 +2,19 @@
 use crate::fulgur::settings::{
     AppSettings, EditorSettings, RecentFiles, ServerProfile, Settings, ShellSettings, TitleBarStyle,
 };
+use crate::fulgur::utils::portable::PortableLayout;
 use std::path::PathBuf;
 use tempfile::TempDir;
+
+#[test]
+fn automatic_update_checks_migrate_and_preserve_opt_out() {
+    let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+    assert!(settings.automatic_update_checks);
+    settings.automatic_update_checks = false;
+    let saved = serde_json::to_string(&settings).unwrap();
+    let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+    assert!(!restored.automatic_update_checks);
+}
 
 #[test]
 fn markdown_preview_defaults_to_full_width_and_respects_a_saved_limit() {
@@ -559,6 +570,28 @@ fn validate_keeps_valid_server_url() {
 }
 
 #[test]
+fn validate_clears_non_http_server_url() {
+    let mut settings = Settings::new();
+    push_profile(&mut settings).server_url = Some("example.com:3000".to_string());
+    settings.validate();
+    assert_eq!(
+        settings.app_settings.synchronization_settings.profiles[0].server_url,
+        None
+    );
+}
+
+#[test]
+fn validate_strips_trailing_slashes_from_server_url() {
+    let mut settings = Settings::new();
+    push_profile(&mut settings).server_url = Some("https://sync.example.com/".to_string());
+    settings.validate();
+    assert_eq!(
+        settings.app_settings.synchronization_settings.profiles[0].server_url,
+        Some("https://sync.example.com".to_string())
+    );
+}
+
+#[test]
 fn validate_keeps_none_server_url_unchanged() {
     let mut settings = Settings::new();
     push_profile(&mut settings).server_url = None;
@@ -945,6 +978,26 @@ fn load_for_startup_restores_the_backup_and_keeps_both_files() {
 }
 
 #[test]
+fn load_for_startup_keeps_restored_settings_across_launches_without_a_save() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("settings.json");
+    let backup = dir.path().join("settings.json.bak");
+    let mut backed_up = Settings::new();
+    backed_up.editor_settings.font_size = 18.0;
+    backed_up.save_to_path(&backup).unwrap();
+    std::fs::write(&path, b"not valid json").unwrap();
+
+    let recovered = Settings::load_for_startup_from_path(&path);
+    let relaunched = Settings::load_for_startup_from_path(&path);
+
+    assert!(recovered.settings == backed_up);
+    assert!(!relaunched.is_first_run, "a relaunch is not a first run");
+    assert!(relaunched.load_problem.is_none());
+    assert!(relaunched.settings == backed_up);
+    assert!(Settings::load_from_path(&backup).unwrap() == backed_up);
+}
+
+#[test]
 fn load_for_startup_reports_an_unreadable_file_instead_of_a_first_run() {
     // A directory in place of the file fails to read with an error other than
     // `NotFound` on every platform, without relying on permissions that a root
@@ -967,13 +1020,14 @@ fn load_for_startup_reports_an_unreadable_file_instead_of_a_first_run() {
 #[cfg(feature = "gpui-test-support")]
 mod gpui_settings_propagation_tests {
     use crate::fulgur::WindowInit;
-    use crate::fulgur::{Fulgur, shared_state::SharedAppState, window_manager::WindowManager};
+    use crate::fulgur::{Fulgur, shared_state::SharedAppState};
     use gpui_kit::{AppContext, BorrowAppContext, Entity, TestAppContext, WindowId, WindowOptions};
 
-    use std::cell::RefCell;
     use std::path::PathBuf;
 
-    use crate::test_support::setup_test_globals;
+    use crate::test_support::{
+        open_test_window_with, register_window_in_global_manager, setup_test_globals,
+    };
 
     /// Open a test window with a mounted `Fulgur` root view.
     ///
@@ -983,44 +1037,13 @@ mod gpui_settings_propagation_tests {
     /// ### Returns
     /// - `(WindowId, Entity<Fulgur>)`: The opened window ID and owned `Fulgur` entity.
     fn open_window_with_fulgur(cx: &mut TestAppContext) -> (WindowId, Entity<Fulgur>) {
-        let window_id_slot: RefCell<Option<WindowId>> = RefCell::new(None);
-        let fulgur_slot: RefCell<Option<Entity<Fulgur>>> = RefCell::new(None);
-        cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                let window_id = window.window_handle().window_id();
-                let fulgur = Fulgur::new(window, cx, window_id, WindowInit::Empty);
-                *window_id_slot.borrow_mut() = Some(window_id);
-                *fulgur_slot.borrow_mut() = Some(fulgur.clone());
-                cx.new(|cx| gpui_kit::component::Root::new(fulgur, window, cx))
-            })
-            .expect("failed to open test window");
+        let (window, fulgur) = open_test_window_with(cx, WindowOptions::default(), |window, cx| {
+            let window_id = window.window_handle().window_id();
+            let fulgur = Fulgur::new(window, cx, window_id, WindowInit::Empty);
+            let root = cx.new(|cx| gpui_kit::component::Root::new(fulgur.clone(), window, cx));
+            (root, fulgur)
         });
-        (
-            window_id_slot
-                .into_inner()
-                .expect("failed to capture test window id"),
-            fulgur_slot
-                .into_inner()
-                .expect("failed to capture test Fulgur entity"),
-        )
-    }
-
-    /// Register a test window in the shared `WindowManager` global.
-    ///
-    /// ### Arguments
-    /// - `cx`: The GPUI test app context.
-    /// - `window_id`: The window ID to register.
-    /// - `fulgur`: The `Fulgur` entity associated with the window.
-    fn register_window_in_global_manager(
-        cx: &mut TestAppContext,
-        window_id: WindowId,
-        fulgur: &Entity<Fulgur>,
-    ) {
-        cx.update(|cx| {
-            cx.update_global::<WindowManager, _>(|manager, _| {
-                manager.register(window_id, fulgur.downgrade());
-            });
-        });
+        (window.window_id(), fulgur)
     }
 
     #[gpui_kit::test]
@@ -1166,9 +1189,15 @@ mod gpui_settings_propagation_tests {
 }
 
 #[test]
-fn app_settings_default_to_the_classic_title_bar() {
+fn app_settings_default_to_the_unified_title_bar() {
     let app_settings = AppSettings::new();
-    assert_eq!(app_settings.title_bar_style, TitleBarStyle::Classic);
+    assert_eq!(app_settings.title_bar_style, TitleBarStyle::Unified);
+}
+
+#[test]
+fn classic_title_bar_does_not_report_the_unified_layout() {
+    let mut app_settings = AppSettings::new();
+    app_settings.title_bar_style = TitleBarStyle::Classic;
     assert!(
         !app_settings.uses_unified_title_bar(),
         "the classic title bar must never report the unified layout"
@@ -1186,7 +1215,7 @@ fn unified_title_bar_is_reported_on_every_platform() {
 }
 
 #[test]
-fn settings_load_without_title_bar_style_defaults_to_classic() {
+fn settings_load_without_title_bar_style_defaults_to_unified() {
     // Settings files written before the option existed have no `title_bar_style` key.
     let json = r#"{
         "editor_settings": {
@@ -1216,18 +1245,58 @@ fn settings_load_without_title_bar_style_defaults_to_classic() {
     let settings: Settings = serde_json::from_str(json).unwrap();
     assert_eq!(
         settings.app_settings.title_bar_style,
-        TitleBarStyle::Classic
+        TitleBarStyle::Unified
     );
 }
 
 #[test]
 fn title_bar_style_survives_a_serde_round_trip() {
     let mut settings = Settings::new();
-    settings.app_settings.title_bar_style = TitleBarStyle::Unified;
+    settings.app_settings.title_bar_style = TitleBarStyle::Classic;
     let json = serde_json::to_string(&settings).unwrap();
     let restored: Settings = serde_json::from_str(&json).unwrap();
     assert_eq!(
         restored.app_settings.title_bar_style,
-        TitleBarStyle::Unified
+        TitleBarStyle::Classic
     );
+}
+
+#[test]
+fn portable_recent_files_are_stored_relative_and_follow_a_moved_drive() {
+    let base = std::env::temp_dir();
+    let stick = PortableLayout::new(base.join("STICK").join("Fulgur"), base.join("STICK"));
+    let moved = PortableLayout::new(base.join("MOVED").join("Fulgur"), base.join("MOVED"));
+    let on_stick = base.join("STICK").join("Docs").join("notes.md");
+    let elsewhere = base.join("HOME").join("hosts");
+    let mut settings = Settings::new();
+    settings.add_recent_file(elsewhere.clone());
+    settings.add_recent_file(on_stick);
+
+    let json = settings.to_settings_json(Some(&stick)).unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let restored = Settings::from_settings_json(&json, Some(&moved)).unwrap();
+
+    assert_eq!(
+        raw["recent_files"]["files"][1],
+        serde_json::json!(PathBuf::from("..").join("Docs").join("notes.md"))
+    );
+    assert_eq!(
+        restored.get_recent_files(),
+        [base.join("MOVED").join("Docs").join("notes.md"), elsewhere]
+    );
+    assert_eq!(
+        settings.get_recent_files()[0],
+        base.join("STICK").join("Docs").join("notes.md"),
+        "persisting must not change the in-memory paths"
+    );
+}
+
+#[test]
+fn settings_json_is_unchanged_outside_portable_mode() {
+    let mut settings = Settings::new();
+    settings.add_recent_file(PathBuf::from("relative-looking.md"));
+
+    let json = settings.to_settings_json(None).unwrap();
+
+    assert_eq!(json, serde_json::to_string_pretty(&settings).unwrap());
 }

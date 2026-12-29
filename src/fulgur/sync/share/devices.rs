@@ -1,7 +1,7 @@
 use crate::fulgur::{
     settings::ServerProfile,
     sync::{
-        access_token::{TokenStateManager, get_valid_token},
+        access_token::{TokenStateManager, with_valid_token},
         synchronization::{
             MAX_HTTP_DEVICES_RESPONSE_BYTES, SynchronizationError, handle_ureq_error,
         },
@@ -31,6 +31,23 @@ pub fn get_icon(device: &Device) -> Icon {
     }
 }
 
+/// List the public keys the server published for a set of devices.
+///
+/// ### Arguments
+/// - `devices`: The devices returned by `get_devices`
+///
+/// ### Returns
+/// - `impl Iterator<Item = (&str, &str)>`: The `(device_id, public_key)` pairs
+///   of the devices that have a key
+pub fn published_keys(devices: &[Device]) -> impl Iterator<Item = (&str, &str)> {
+    devices.iter().filter_map(|device| {
+        device
+            .public_key
+            .as_deref()
+            .map(|key| (device.id.as_str(), key))
+    })
+}
+
 /// Get the devices from the server
 ///
 /// ### Arguments
@@ -54,13 +71,14 @@ pub fn get_devices(
     let Some(server_url) = profile.server_url.clone() else {
         return Err(SynchronizationError::ServerUrlMissing);
     };
-    let token = get_valid_token(profile, token_state, http_agent)?;
     let devices_url = format!("{server_url}/api/devices");
-    let mut response = http_agent
-        .get(&devices_url)
-        .header("Authorization", &format!("Bearer {token}"))
-        .call()
-        .map_err(|e| handle_ureq_error(e, "Failed to get devices"))?;
+    let mut response = with_valid_token(profile, token_state, http_agent, |token| {
+        http_agent
+            .get(&devices_url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .map_err(|e| handle_ureq_error(e, "Failed to get devices"))
+    })?;
 
     let body = response
         .body_mut()
@@ -103,10 +121,11 @@ mod tests {
     use crate::fulgur::sync::{
         access_token::TokenStateManager, synchronization::SynchronizationError,
     };
+    use crate::fulgur::utils::http_agent::new_http_agent;
     use std::sync::Arc;
 
     fn make_http_agent() -> ureq::Agent {
-        ureq::Agent::new_with_config(ureq::config::Config::builder().build())
+        new_http_agent(None, None)
     }
 
     #[test]

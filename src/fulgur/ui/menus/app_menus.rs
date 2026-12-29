@@ -1,11 +1,13 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 use super::actions::{
-    About, ClearRecentFiles, CloseAllFiles, CloseFile, CloseWindow, FindInFile, GetTheme,
-    JumpToLine, NewFile, NewShell, NewWindow, NextTab, NoneAction, OpenFile, OpenPath,
-    OpenRecentFile, OpenRemote, PreviousTab, PrintFile, Quit, SaveFile, SaveFileAs, SelectTheme,
-    SettingsTab, ToggleColorPicker, ToggleCommandPalette, ToggleSoftWrap, ViewLog,
+    About, ClearRecentFiles, CloseAllFiles, CloseFile, CloseWindow, FindAndReplace, FindInFile,
+    FoldAll, FoldAtLevel, GetTheme, JumpToLine, NewFile, NewShell, NewWindow, NextTab, NoneAction,
+    OpenConfigFolder, OpenFile, OpenPath, OpenRecentFile, OpenRemote, PreviousTab, PrintFile, Quit,
+    SaveFile, SaveFileAs, SelectTheme, SettingsTab, ToggleColorPicker, ToggleCommandPalette,
+    ToggleFold, ToggleSoftWrap, UnfoldAll, ViewLog,
 };
 use crate::fulgur::Fulgur;
+use crate::fulgur::editor_tab::MAX_FOLD_LEVEL;
 use crate::fulgur::shared_state::SharedAppState;
 use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 #[cfg(not(target_os = "macos"))]
@@ -44,6 +46,10 @@ pub fn build_menus(recent_files: &[PathBuf]) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action(crate::fulgur::i18n::text("About Fun Editor"), About),
+                MenuItem::action(
+                    crate::fulgur::i18n::text("Check for updates"),
+                    super::CheckForUpdates,
+                ),
                 MenuItem::Separator,
                 MenuItem::action(crate::fulgur::i18n::text("Settings"), SettingsTab),
                 MenuItem::action(crate::fulgur::i18n::text("Select theme"), SelectTheme),
@@ -118,7 +124,13 @@ pub fn build_menus(recent_files: &[PathBuf]) -> Vec<Menu> {
                     AddCursorBelow,
                 ),
                 MenuItem::separator(),
-                MenuItem::action(crate::fulgur::i18n::text("Find & Replace"), FindInFile),
+                folding_submenu(),
+                MenuItem::separator(),
+                MenuItem::action(crate::fulgur::i18n::text("Find"), FindInFile),
+                MenuItem::action(
+                    crate::fulgur::i18n::text("Find and Replace"),
+                    FindAndReplace,
+                ),
             ],
         },
         Menu {
@@ -134,6 +146,10 @@ pub fn build_menus(recent_files: &[PathBuf]) -> Vec<Menu> {
                 MenuItem::action(crate::fulgur::i18n::text("Soft Wrap"), ToggleSoftWrap),
                 MenuItem::separator(),
                 MenuItem::action(crate::fulgur::i18n::text("View log"), ViewLog),
+                MenuItem::action(
+                    crate::fulgur::i18n::text("Open config folder"),
+                    OpenConfigFolder,
+                ),
                 // macOS appends "Enter Full Screen" to the View menu, other platforms add nothing
                 #[cfg(target_os = "macos")]
                 MenuItem::separator(),
@@ -150,6 +166,33 @@ pub fn build_menus(recent_files: &[PathBuf]) -> Vec<Menu> {
             ],
         },
     ]
+}
+
+/// Build the Folding submenu of the Edit menu, acting on the active editor
+///
+/// ### Returns
+/// - `MenuItem`: The submenu with the toggle, fold all, unfold all and per-level commands
+fn folding_submenu() -> MenuItem {
+    let mut items = vec![
+        MenuItem::action(crate::fulgur::i18n::text("Toggle Fold"), ToggleFold),
+        MenuItem::action(crate::fulgur::i18n::text("Fold All"), FoldAll),
+        MenuItem::action(crate::fulgur::i18n::text("Unfold All"), UnfoldAll),
+        MenuItem::separator(),
+    ];
+    items.extend((1..=MAX_FOLD_LEVEL).map(|level| {
+        MenuItem::action(
+            crate::fulgur::i18n::format(
+                format_args!("Fold Level {level}"),
+                format_args!("{level}단계 접기"),
+            ),
+            FoldAtLevel(level),
+        )
+    }));
+    MenuItem::Submenu(Menu {
+        name: crate::fulgur::i18n::text("Folding").into(),
+        disabled: false,
+        items,
+    })
 }
 
 /// Inputs of the application menus, compared between rebuilds
@@ -222,7 +265,11 @@ fn rebuild_app_menus(inputs: &AppMenuInputs, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::build_menus;
-    use crate::fulgur::ui::menus::{CheckForUpdates, CloseWindow, NewFile, NewShell, ViewLog};
+    use crate::fulgur::editor_tab::MAX_FOLD_LEVEL;
+    use crate::fulgur::ui::menus::{
+        CheckForUpdates, CloseWindow, FindAndReplace, FindInFile, FoldAll, FoldAtLevel, NewFile,
+        NewShell, OpenConfigFolder, ToggleFold, UnfoldAll, ViewLog,
+    };
     use core::prelude::v1::test;
     use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
     use gpui_kit::{Action, MenuItem};
@@ -245,8 +292,50 @@ mod tests {
     }
 
     #[test]
+    fn test_edit_menu_folding_submenu_exposes_every_fold_command() {
+        let menus = build_menus(&[]);
+        let folding_items: Vec<&MenuItem> = menus
+            .iter()
+            .filter(|menu| menu.name == "Edit")
+            .flat_map(|menu| menu.items.iter())
+            .filter_map(|item| match item {
+                MenuItem::Submenu(submenu) if submenu.name == "Folding" => Some(&submenu.items),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let exposes = |action: &dyn Action| {
+            folding_items.iter().any(|item| match item {
+                MenuItem::Action { action: bound, .. } => bound.partial_eq(action),
+                _ => false,
+            })
+        };
+
+        assert!(exposes(&ToggleFold));
+        assert!(exposes(&FoldAll));
+        assert!(exposes(&UnfoldAll));
+        for level in 1..=MAX_FOLD_LEVEL {
+            assert!(
+                exposes(&FoldAtLevel(level)),
+                "Fold Level {level} is missing"
+            );
+        }
+    }
+
+    #[test]
+    fn test_edit_menu_exposes_find_and_find_and_replace_separately() {
+        assert!(menu_exposes("Edit", &FindInFile));
+        assert!(menu_exposes("Edit", &FindAndReplace));
+    }
+
+    #[test]
     fn test_view_menu_exposes_view_log() {
         assert!(menu_exposes("View", &ViewLog));
+    }
+
+    #[test]
+    fn test_view_menu_exposes_open_config_folder() {
+        assert!(menu_exposes("View", &OpenConfigFolder));
     }
 
     #[test]
@@ -284,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn test_app_menu_omits_check_for_updates() {
-        assert!(!menu_exposes("Fun Editor", &CheckForUpdates));
+    fn test_app_menu_offers_check_for_updates() {
+        assert!(menu_exposes("Fun Editor", &CheckForUpdates));
     }
 }

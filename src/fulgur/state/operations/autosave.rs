@@ -1,3 +1,4 @@
+use super::save::SnapshotKind;
 use crate::fulgur::{Fulgur, shared_state::SharedAppState};
 use gpui_kit::{App, Global, Task};
 use std::time::Duration;
@@ -45,7 +46,7 @@ impl Fulgur {
     /// ### Arguments
     /// - `cx`: The application context
     fn autosave_session(cx: &mut App) {
-        let Some(windows_state) = Self::build_session_snapshot(cx) else {
+        let Some(windows_state) = Self::build_session_snapshot(cx, SnapshotKind::Background) else {
             log::debug!("No window registered at autosave, keeping the persisted session");
             return;
         };
@@ -80,7 +81,8 @@ mod tests {
         let db = StateDb::open(path).expect("open the state database");
         cx.update(|_, cx| {
             cx.update_global::<SharedAppState, _>(|shared, _| {
-                shared.state_writer = Arc::new(StateWriter::new(Some(db)));
+                shared.state_writer =
+                    Arc::new(StateWriter::new(Some(db), shared.notification_tx.clone()));
             });
         });
     }
@@ -151,7 +153,8 @@ mod tests {
     fn flush_and_load(cx: &mut VisualTestContext, path: &Path) -> WindowsState {
         cx.update(|_, cx| {
             cx.update_global::<SharedAppState, _>(|shared, _| {
-                shared.state_writer = Arc::new(StateWriter::new(None));
+                shared.state_writer =
+                    Arc::new(StateWriter::new(None, shared.notification_tx.clone()));
             });
         });
         let session = StateDb::open(path)

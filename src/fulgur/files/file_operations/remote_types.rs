@@ -1,9 +1,11 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
+use super::DiskChangePolicy;
 use crate::fulgur::Fulgur;
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::sync::ssh::{
     save_queue::RemoteSavePermit,
     session::HostKeyDecision,
-    sftp::RemoteDirectoryEntry,
+    sftp::{RemoteBaseline, RemoteDirectoryEntry, RemoteFileVersion},
     url::{RemoteSpec, format_host_for_url},
 };
 use crate::fulgur::ui::tabs::editor_tab::ContentRevision;
@@ -27,12 +29,16 @@ pub const SSH_SAVE_TIMEOUT_LABEL: &str = "SSH save timed out";
 
 /// Result of a successfully loaded remote file, delivered by the SSH background thread.
 pub struct RemoteFileResult {
-    pub version: Option<[u8; 32]>,
     pub spec: RemoteSpec,
+    /// The buffer text, in the form `LineEnding::normalize` produces
     pub content: String,
     pub encoding: String,
+    /// The line-ending style the file is written back with
+    pub line_ending: LineEnding,
     pub lossy: bool,
     pub file_size: usize,
+    /// Version of the file the content was read from, `None` when unknown.
+    pub version: Option<RemoteFileVersion>,
 }
 
 /// Data required to open a remote browsing dialog when the requested path is not a file.
@@ -156,8 +162,8 @@ pub fn format_remote_endpoint_label(prefix: &str, host: &str, port: u16, user: &
     }
 }
 
-/// Work run on the UI thread once a remote save has succeeded.
-pub type RemoteSaveContinuation =
+/// Work run on the UI thread once a local or remote save has succeeded.
+pub type SaveContinuation =
     Rc<dyn Fn(&mut Fulgur, &mut gpui_kit::Window, &mut gpui_kit::Context<Fulgur>)>;
 
 /// A remote save requested from the UI thread.
@@ -167,24 +173,38 @@ pub struct RemoteSaveRequest {
     /// Remote file specification for the tab
     pub spec: RemoteSpec,
     /// Snapshot of editor text, used to reset the modified baseline
-    pub contents: String,
+    pub contents: RemoteSavedContent,
     /// The encoded file contents to write to the remote host
     pub bytes: Vec<u8>,
+    /// What the save does if the file changed on the server
+    pub(crate) disk_change_policy: DiskChangePolicy,
     /// Runs after a successful save; dropped unrun when the save fails or is superseded
-    pub on_saved: Option<RemoteSaveContinuation>,
+    pub on_saved: Option<SaveContinuation>,
+}
+
+/// The editor text a remote save sends, and the line-ending style it is
+/// written with, which become the tab's saved baseline once the write succeeds.
+pub struct RemoteSavedContent {
+    /// The buffer text of the snapshot
+    pub text: String,
+    /// The line-ending style the bytes were written with
+    pub line_ending: LineEnding,
 }
 
 /// Inputs required to execute a remote save in the SSH worker thread.
 pub struct RemoteSaveTaskParams {
-    pub expected: [u8; 32],
     pub tab_id: TabId,
     pub request_id: u64,
     pub spec: RemoteSpec,
-    pub saved_content: Arc<String>,
+    pub saved_content: Arc<RemoteSavedContent>,
     pub saved_bytes: Arc<Vec<u8>>,
+    /// What the save does if the file changed on the server
+    pub(crate) disk_change_policy: DiskChangePolicy,
+    /// Version of the remote file the tab's buffer is based on
+    pub baseline: RemoteBaseline,
     pub remote_save_permit: RemoteSavePermit,
     /// Runs after a successful save; dropped unrun when the save fails or is superseded
-    pub on_saved: Option<RemoteSaveContinuation>,
+    pub on_saved: Option<SaveContinuation>,
 }
 
 #[cfg(test)]

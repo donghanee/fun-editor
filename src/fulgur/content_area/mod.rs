@@ -3,6 +3,8 @@ mod context_menu;
 pub(super) mod document_bar;
 pub(super) mod document_zoom;
 mod markdown_links;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod markdown_panel_interaction_tests;
 mod markdown_preview;
 /// Rendering regressions for the Markdown preview.
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -10,12 +12,12 @@ mod markdown_preview_tests;
 mod markdown_scroll_sync;
 
 use crate::fulgur::ui::tabs::markdown_preview_source::MarkdownPreviewSource;
+use crate::fulgur::ui::tabs::settings_tab::SettingsTab;
 use crate::fulgur::ui::tabs::shell_tab::ShellView;
 use crate::fulgur::ui::tabs::tab::TabId;
 use crate::fulgur::{
     Fulgur, editor_tab, languages::supported_languages::SupportedLanguage, tab::Tab,
 };
-use gpui_kit::base::text::TextView;
 use gpui_kit::component::{
     ActiveTheme, WindowExt,
     input::{Editor, EditorState},
@@ -27,7 +29,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent,
-    ParentElement, SharedString, Styled, Window, div, px,
+    ParentElement, SharedString, Styled, TestSupportExt, Window, div, px,
 };
 
 impl Fulgur {
@@ -57,7 +59,7 @@ impl Fulgur {
                 csv_table: Option<Entity<TableState<editor_tab::CsvTableDelegate>>>,
                 blocks_user_edits: bool,
             },
-            Settings,
+            Settings(SettingsTab),
             MarkdownPreview {
                 preview: Entity<MarkdownPreviewSource>,
             },
@@ -103,7 +105,7 @@ impl Fulgur {
                     csv_table: editor_tab.csv_table.clone(),
                     blocks_user_edits: editor_tab.blocks_user_edits(),
                 },
-                Tab::Settings(_) => ActiveTabRenderData::Settings,
+                Tab::Settings(settings_tab) => ActiveTabRenderData::Settings(settings_tab.clone()),
                 Tab::Shell(shell_tab) => ActiveTabRenderData::Shell {
                     view: shell_tab.view.clone(),
                 },
@@ -157,41 +159,14 @@ impl Fulgur {
                     if shows_markdown_panel
                         && let Some(markdown_preview) = self.ensure_markdown_panel_preview(&tab, cx)
                     {
-                        let (preview_state, base_dir) = {
-                            let markdown_preview = markdown_preview.read(cx);
-                            (
-                                markdown_preview.view_state(),
-                                markdown_preview
-                                    .base_dir()
-                                    .map(std::path::Path::to_path_buf),
-                            )
-                        };
-                        let link_tooltip = Self::markdown_link_tooltip(base_dir.clone());
-                        let boundary = base_dir.as_deref().map(|dir| self.workspace_boundary(dir));
-                        let link_handler = Self::markdown_link_handler(
-                            self.remote_document_context(tab_id, cx),
-                            base_dir,
-                            boundary.clone(),
-                            cx,
-                        );
-                        let text_view = TextView::new(&preview_state)
-                            .markdown_extensions(self.markdown_preview_extensions(&preview_state))
+                        let preview_state = markdown_preview.read(cx).view_state();
+                        let text_view = self
+                            .markdown_preview_text_view(&markdown_preview, cx)
                             .flex_none()
                             .py_0()
-                            .px_2()
-                            .scrollable(true)
-                            .selectable(true)
-                            .on_link_click(link_handler)
-                            .link_tooltip(link_tooltip)
-                            .code_block_actions(|code_block, _window, _cx| {
-                                Self::markdown_code_block_copy(code_block.code())
-                            })
-                            .table_actions(Self::markdown_table_actions);
+                            .px_2();
                         let preview = self
-                            .layout_markdown_preview(
-                                Self::with_markdown_task_toggles(text_view, &markdown_preview, cx),
-                                boundary,
-                            )
+                            .layout_markdown_preview(text_view)
                             .bg(cx.theme().muted)
                             .into_any_element();
                         if mode == document_bar::Mode::Preview {
@@ -226,6 +201,7 @@ impl Fulgur {
                                             div()
                                                 .id("markdown-editor")
                                                 .relative()
+                                                .test_support()
                                                 .size_full()
                                                 .capture_any_mouse_down(capture_right_click)
                                                 .capture_key_down(editor_keys)
@@ -258,13 +234,13 @@ impl Fulgur {
                         .child(editor_input)
                         .into_any_element();
                 }
-                ActiveTabRenderData::Settings => {
+                ActiveTabRenderData::Settings(settings_tab) => {
                     return v_flex()
                         .id("settings-tab-scrollable")
                         .w_full()
                         .flex_1()
                         .overflow_y_scrollbar()
-                        .child(self.render_settings(window, cx))
+                        .child(self.render_settings(&settings_tab, window, cx))
                         .into_any_element();
                 }
                 ActiveTabRenderData::Shell { view } => {
@@ -277,39 +253,8 @@ impl Fulgur {
                         .into_any_element();
                 }
                 ActiveTabRenderData::MarkdownPreview { preview } => {
-                    let (view_state, base_dir) = {
-                        let preview = preview.read(cx);
-                        (
-                            preview.view_state(),
-                            preview.base_dir().map(std::path::Path::to_path_buf),
-                        )
-                    };
-                    let link_tooltip = Self::markdown_link_tooltip(base_dir.clone());
-                    let boundary = base_dir.as_deref().map(|dir| self.workspace_boundary(dir));
-                    let link_handler = Self::markdown_link_handler(
-                        self.remote_document_context(preview.read(cx).source_tab_id(), cx),
-                        base_dir,
-                        boundary.clone(),
-                        cx,
-                    );
-                    let text_view = TextView::new(&view_state)
-                        .markdown_extensions(self.markdown_preview_extensions(&view_state))
-                        .py_2()
-                        .px_4()
-                        .scrollable(true)
-                        .selectable(true)
-                        .on_link_click(link_handler)
-                        .link_tooltip(link_tooltip)
-                        .code_block_actions(|code_block, _window, _cx| {
-                            Self::markdown_code_block_copy(code_block.code())
-                        })
-                        .table_actions(Self::markdown_table_actions);
-                    let preview = self
-                        .layout_markdown_preview(
-                            Self::with_markdown_task_toggles(text_view, &preview, cx),
-                            boundary,
-                        )
-                        .into_any_element();
+                    let text_view = self.markdown_preview_text_view(&preview, cx).py_2().px_4();
+                    let preview = self.layout_markdown_preview(text_view).into_any_element();
                     return v_flex()
                         .w_full()
                         .flex_1()

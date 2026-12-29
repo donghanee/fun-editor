@@ -2,39 +2,16 @@
 use super::{
     assert_recovery_content, configured_tab_states, restore_and_snapshot, startup_snapshot,
 };
+use crate::fulgur::state::SnapshotKind;
 use crate::fulgur::{
     Fulgur,
     editor_tab::TabLocation,
     state::persistence::{TabContent, TabState, file_modified_system_time, format_modified_time},
 };
-use crate::test_support::setup_fulgur_with_root as setup_fulgur;
+use crate::test_support::{setup_fulgur_with_root as setup_fulgur, write_with_mtime};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-use std::{
-    fs,
-    path::Path,
-    time::{Duration, SystemTime},
-};
+use std::{fs, path::Path, time::SystemTime};
 use tempfile::TempDir;
-
-/// Write a file and pin its modification time, so tests do not depend on clock resolution.
-///
-/// ### Arguments
-/// - `path`: The file to write
-/// - `text`: The file content
-/// - `unix_seconds`: The modification time to set, in seconds since the Unix epoch
-///
-/// ### Returns
-/// - `SystemTime`: The modification time now carried by the file
-fn write_with_mtime(path: &Path, text: &str, unix_seconds: u64) -> SystemTime {
-    fs::write(path, text).expect("write test file");
-    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(unix_seconds);
-    fs::File::options()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.set_modified(modified))
-        .expect("set test file mtime");
-    modified
-}
 
 /// Open a dirty tab on a file, change the file behind it, then snapshot the window.
 ///
@@ -68,7 +45,9 @@ fn snapshot_dirty_tab_after_external_change(
     );
     write_with_mtime(path, "changed externally", 1_100_000_000);
     cx.update(|_, cx| fulgur.update(cx, before_snapshot));
-    let snapshot = fulgur.read_with(cx, Fulgur::build_window_state_without_bounds);
+    let snapshot = fulgur.read_with(cx, |this, cx| {
+        this.build_window_state_without_bounds(cx, SnapshotKind::Blocking)
+    });
     let persisted = snapshot.tabs.into_iter().next().expect("expected a tab");
     (persisted, opened_version)
 }
@@ -84,7 +63,7 @@ fn snapshot_dirty_tab_after_external_change(
 /// - `bool`: `true` when a conflict is pending for `path`
 fn conflict_queued_for(fulgur: &Entity<Fulgur>, cx: &VisualTestContext, path: &Path) -> bool {
     fulgur.read_with(cx, |this, _| {
-        this.file_watch_state.pending_conflicts.contains_key(path)
+        this.file_watch_state.pending_conflicts.contains(path)
     })
 }
 
@@ -107,6 +86,7 @@ fn restored_local_recovery_survives_newer_file_and_queues_conflict(cx: &mut Test
         share: None,
         encoding: None,
         lossy_decode: false,
+        line_ending: None,
     };
     let (fulgur, mut visual_cx) = setup_fulgur(cx);
 
@@ -114,7 +94,7 @@ fn restored_local_recovery_survives_newer_file_and_queues_conflict(cx: &mut Test
 
     assert_recovery_content(&snapshot.tabs[0], "recovered local edits");
     let conflict_queued = fulgur.read_with(&visual_cx, |this, _| {
-        this.file_watch_state.pending_conflicts.contains_key(&path)
+        this.file_watch_state.pending_conflicts.contains(&path)
     });
     assert!(
         conflict_queued,

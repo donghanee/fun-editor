@@ -1,8 +1,8 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
 use super::{AppNotification, SharedAppState, SyncState};
 use crate::fulgur::settings::ProfileId;
-use crate::fulgur::state::{RemoteHistory, StateDb};
-use crate::fulgur::utils::crypto_helper::ProfileKeyFailure;
+use crate::fulgur::state::{DeviceKeyPins, RemoteHistory, StateDb};
+use crate::fulgur::utils::crypto_helper::{ProfileKeyFailure, describe_key_failures};
 use crate::fulgur::{
     settings::Settings, settings::Themes, sync::synchronization::SynchronizationStatus,
 };
@@ -38,6 +38,24 @@ impl SharedAppState {
         })
     }
 
+    /// Read the share recipient public keys pinned in the session-state database.
+    ///
+    /// ### Arguments
+    /// - `state_db`: The session-state database, `None` when none could be opened
+    ///
+    /// ### Returns
+    /// - `DeviceKeyPins`: The persisted pins, empty when there is no database or
+    ///   when they cannot be read, so every device is pinned again on next sight
+    pub(super) fn load_device_key_pins(state_db: Option<&StateDb>) -> DeviceKeyPins {
+        let Some(state_db) = state_db else {
+            return DeviceKeyPins::default();
+        };
+        state_db.load_device_key_pins().unwrap_or_else(|e| {
+            log::error!("Failed to load the pinned device keys: {e}");
+            DeviceKeyPins::default()
+        })
+    }
+
     /// Ensure the active profiles have encryption keys before synchronization starts.
     ///
     /// ### Arguments
@@ -61,27 +79,13 @@ impl SharedAppState {
         }
         match check_keys(settings) {
             Ok(failures) if failures.is_empty() => StartupKeyCheck::default(),
-            Ok(failures) => {
-                let details = failures
-                    .iter()
-                    .map(|failure| format!("{}: {}", failure.profile_name, failure.error))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                StartupKeyCheck {
-                    failed_profiles: failures
-                        .into_iter()
-                        .map(|failure| failure.profile_id)
-                        .collect(),
-                    error: Some(crate::fulgur::i18n::format(
-                        format_args!(
-                            "Failed to initialize encryption keys. The affected servers stay disconnected until you reconnect them or restart Fun Editor. Error: {details}"
-                        ),
-                        format_args!(
-                            "암호화 키를 초기화할 수 없습니다. 해당 서버에 다시 연결하거나 Fun Editor를 재시작하세요. 오류: {details}"
-                        ),
-                    )),
-                }
-            }
+            Ok(failures) => StartupKeyCheck {
+                error: Some(describe_key_failures(&failures)),
+                failed_profiles: failures
+                    .into_iter()
+                    .map(|failure| failure.profile_id)
+                    .collect(),
+            },
             Err(e) => {
                 let error_msg = format!("Failed to save the generated encryption keys: {e}");
                 log::error!("{error_msg}");
@@ -93,13 +97,15 @@ impl SharedAppState {
         }
     }
 
-    /// Load themes from disk
+    /// Load themes from disk, logging the failure when they cannot be loaded
     ///
     /// ### Returns
     /// - `Some(Themes)`: The loaded themes
     /// - `None`: If themes cannot be loaded
     pub(super) fn load_themes() -> Option<Themes> {
-        Themes::load().ok()
+        Themes::load()
+            .inspect_err(|e| log::error!("Failed to load themes: {e}"))
+            .ok()
     }
 
     /// Determine the initial synchronization status based on settings

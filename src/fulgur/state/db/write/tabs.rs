@@ -5,6 +5,7 @@ use super::super::ApplyStats;
 use super::super::paths::path_to_bytes;
 use crate::fulgur::state::TabContent;
 use crate::fulgur::state::persistence::{TabState, WindowState};
+use crate::fulgur::utils::portable::{PortableLayout, to_persisted_path};
 use anyhow::anyhow;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
@@ -39,6 +40,7 @@ struct StoredTab {
     share_size: Option<i64>,
     encoding: Option<String>,
     lossy_decode: bool,
+    line_ending: Option<String>,
 }
 
 /// Reconcile the tab rows of one window with the snapshot.
@@ -46,6 +48,7 @@ struct StoredTab {
 /// ### Arguments
 /// - `conn`: The open transaction
 /// - `window`: The window whose tabs are being persisted
+/// - `path_layout`: Portable layout file paths are persisted relative to, if any
 /// - `stats`: Counters updated for each row written or deleted
 ///
 /// ### Errors
@@ -57,13 +60,14 @@ struct StoredTab {
 pub(super) fn apply_tabs(
     conn: &Connection,
     window: &WindowState,
+    path_layout: Option<&PortableLayout>,
     stats: &mut ApplyStats,
 ) -> anyhow::Result<()> {
     let mut existing = read_stored_tabs(conn, window.window_id)?;
     for (position, tab) in window.tabs.iter().enumerate() {
         let position = i64::try_from(position)
             .map_err(|e| anyhow!("Tab position does not fit an integer: {e}"))?;
-        let desired = stored_tab_from_snapshot(tab, position);
+        let desired = stored_tab_from_snapshot(tab, position, path_layout);
         let fingerprint = tab.content.as_ref().map(|content| {
             let (hash, len) = content.fingerprint();
             ContentFingerprint { hash, len }
@@ -119,7 +123,7 @@ fn read_stored_tabs(
         .prepare(
             "SELECT id, position, title, file_path, last_saved, log_view, color_tag,
                     remote_host, remote_port, remote_user, remote_path, content_hash, content_len,
-                    share_device_name, share_shared_at, share_size, encoding, lossy_decode, profile_id, profile_read_only, cursor_line, cursor_col, read_only
+                    share_device_name, share_shared_at, share_size, encoding, lossy_decode, profile_id, profile_read_only, cursor_line, cursor_col, read_only, line_ending
              FROM tabs WHERE window_id = ?1",
         )
         .map_err(|e| anyhow!("Failed to prepare the stored tab query: {e}"))?;
@@ -146,6 +150,7 @@ fn read_stored_tabs(
                 profile_read_only: row.get(19)?,
                 cursor: gpui_kit::component::input::Position::new(row.get(20)?, row.get(21)?),
                 read_only: row.get(22)?,
+                line_ending: row.get(23)?,
             };
             let hash: Option<i64> = row.get(11)?;
             let len: Option<i64> = row.get(12)?;
@@ -177,14 +182,22 @@ fn read_stored_tabs(
 /// ### Arguments
 /// - `tab`: The snapshot tab
 /// - `position`: Display order of the tab within its window
+/// - `path_layout`: Portable layout the file path is persisted relative to, if any
 ///
 /// ### Returns
 /// - `StoredTab`: The row state the snapshot asks for
-fn stored_tab_from_snapshot(tab: &TabState, position: i64) -> StoredTab {
+fn stored_tab_from_snapshot(
+    tab: &TabState,
+    position: i64,
+    path_layout: Option<&PortableLayout>,
+) -> StoredTab {
     StoredTab {
         position,
         title: tab.title.clone(),
-        file_path: tab.file_path.as_deref().map(path_to_bytes),
+        file_path: tab
+            .file_path
+            .as_deref()
+            .map(|path| path_to_bytes(&to_persisted_path(path, path_layout))),
         last_saved: tab.last_saved.clone(),
         log_view: tab.log_view,
         color_tag: tab.color_tag.clone(),
@@ -217,6 +230,9 @@ fn stored_tab_from_snapshot(tab: &TabState, position: i64) -> StoredTab {
             .map(|share| i64::try_from(share.size_bytes).unwrap_or(i64::MAX)),
         encoding: tab.encoding.clone(),
         lossy_decode: tab.lossy_decode,
+        line_ending: tab
+            .line_ending
+            .map(|line_ending| line_ending.key().to_string()),
     }
 }
 
@@ -276,9 +292,9 @@ fn insert_tab(
         "INSERT INTO tabs (window_id, id, position, title, file_path, content, content_hash,
                            content_len, last_saved, log_view, color_tag, remote_host, remote_port,
                            remote_user, remote_path, share_device_name, share_shared_at, share_size,
-                           encoding, lossy_decode, profile_id, profile_read_only, cursor_line, cursor_col, read_only)
+                           encoding, lossy_decode, profile_id, profile_read_only, cursor_line, cursor_col, read_only, line_ending)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                 ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                 ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
          ON CONFLICT(window_id, id) DO UPDATE SET
              position = excluded.position,
              title = excluded.title,
@@ -297,7 +313,7 @@ fn insert_tab(
              share_shared_at = excluded.share_shared_at,
              share_size = excluded.share_size,
              encoding = excluded.encoding,
-             lossy_decode = excluded.lossy_decode, profile_id = excluded.profile_id, profile_read_only = excluded.profile_read_only, cursor_line = excluded.cursor_line, cursor_col = excluded.cursor_col, read_only = excluded.read_only",
+             lossy_decode = excluded.lossy_decode, profile_id = excluded.profile_id, profile_read_only = excluded.profile_read_only, cursor_line = excluded.cursor_line, cursor_col = excluded.cursor_col, read_only = excluded.read_only, line_ending = excluded.line_ending",
         params![
             window_id,
             id,
@@ -321,6 +337,7 @@ fn insert_tab(
             desired.lossy_decode,
             desired.profile_id,
             desired.profile_read_only, desired.cursor.line, desired.cursor.character, desired.read_only,
+            desired.line_ending,
         ],
     )
     .map_err(|e| anyhow!("Failed to insert tab {id}: {e}"))?;
@@ -357,7 +374,7 @@ fn update_tab(
                          content_hash = ?7, content_len = ?8, last_saved = ?9, log_view = ?10,
                          color_tag = ?11, remote_host = ?12, remote_port = ?13, remote_user = ?14,
                          remote_path = ?15, share_device_name = ?16, share_shared_at = ?17,
-                         share_size = ?18, encoding = ?19, lossy_decode = ?20, profile_id = ?21, profile_read_only = ?22, cursor_line = ?23, cursor_col = ?24, read_only = ?25
+                         share_size = ?18, encoding = ?19, lossy_decode = ?20, profile_id = ?21, profile_read_only = ?22, cursor_line = ?23, cursor_col = ?24, read_only = ?25, line_ending = ?26
          WHERE window_id = ?1 AND id = ?2",
         params![
             window_id,
@@ -382,6 +399,7 @@ fn update_tab(
             desired.lossy_decode,
             desired.profile_id,
             desired.profile_read_only, desired.cursor.line, desired.cursor.character, desired.read_only,
+            desired.line_ending,
         ],
     )
     .map_err(|e| anyhow!("Failed to update tab {id}: {e}"))?;
@@ -414,7 +432,7 @@ fn update_tab_metadata(
                          log_view = ?7, color_tag = ?8, remote_host = ?9, remote_port = ?10,
                          remote_user = ?11, remote_path = ?12, share_device_name = ?13,
                          share_shared_at = ?14, share_size = ?15, encoding = ?16,
-                         lossy_decode = ?17, profile_id = ?18, profile_read_only = ?19, cursor_line = ?20, cursor_col = ?21, read_only = ?22
+                         lossy_decode = ?17, profile_id = ?18, profile_read_only = ?19, cursor_line = ?20, cursor_col = ?21, read_only = ?22, line_ending = ?23
          WHERE window_id = ?1 AND id = ?2",
         params![
             window_id,
@@ -436,6 +454,7 @@ fn update_tab_metadata(
             desired.lossy_decode,
             desired.profile_id,
             desired.profile_read_only, desired.cursor.line, desired.cursor.character, desired.read_only,
+            desired.line_ending,
         ],
     )
     .map_err(|e| anyhow!("Failed to update tab metadata for {id}: {e}"))?;

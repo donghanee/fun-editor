@@ -31,9 +31,9 @@ jobs:
           echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scan.tar.gz' | sha256sum --check
           tar -xzf scan.tar.gz gitleaks
           ./gitleaks dir --redact --ignore-gitleaks-allow src
-      - name: Check notices against Fulgur v0.15.0
+      - name: Check notices against Fulgur v1.0.0
         run: |
-          git fetch --no-tags --depth=1 https://github.com/fulgur-app/Fulgur.git 50910d90d9d023749b3ce5123ad1834139c34c6e
+          git fetch --no-tags --depth=1 https://github.com/fulgur-app/Fulgur.git 052bf5cfbffe1258d18cfe7f1f5eae4ea1ff5edd
           python3 scripts/check-notices.py
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:

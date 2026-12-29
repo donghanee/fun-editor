@@ -1,8 +1,9 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
+use crate::fulgur::ui::menus::{NoneAction, folding_popup_menu};
 use crate::fulgur::ui::tabs::tab_bar::{
     CloseAllOtherTabs, CloseAllTabsAction, CloseTabAction, CloseTabsToLeft, CloseTabsToRight,
-    CopyPath, DuplicateTab, RenameTab, SendTabToWindowNoOp, SetTabColor, ShowInFileManager, TabBar,
-    TabBarEvent,
+    CopyPath, DuplicateTab, FoldTab, RenameTab, SendTabToWindowNoOp, SetTabColor,
+    ShowInFileManager, TabBar, TabBarEvent,
 };
 use crate::fulgur::{
     Fulgur, i18n::tr, settings::TabColorStyle, tab::Tab, ui::icons::CustomIcon,
@@ -144,7 +145,7 @@ impl TabBar {
             .id(("tab", tab_id.0))
             .role(Role::Tab)
             .aria_selected(is_active)
-            .aria_label(tab.title())
+            .aria_label(tab.title(cx))
             .when(is_preview, |this| {
                 this.aria_description(Self::preview_tab_description())
             })
@@ -226,7 +227,7 @@ impl TabBar {
         } else if let Some(hint) = preview_hint {
             tab_div = tab_div.tooltip(move |window, cx| Tooltip::new(hint).build(window, cx));
         }
-        let (filename, folder) = Self::get_tab_display_title(tab, filename_counts);
+        let (filename, folder) = Self::get_tab_display_title(tab, filename_counts, cx);
         let modified_indicator = if tab.is_modified() { " •" } else { "" };
         let color_style = fulgur.settings.app_settings.tab_color_style;
         let theme_title_color = if is_active {
@@ -295,7 +296,7 @@ impl TabBar {
             );
         }
         let is_markdown_preview = tab.as_markdown_preview().is_some();
-        let title = tab.title();
+        let title = tab.title(cx);
         let is_modified = tab.is_modified();
         let mut tab_with_content = tab_div
             .child(title_container)
@@ -515,6 +516,33 @@ impl TabBar {
                     crate::fulgur::i18n::text("Color Tag"),
                     Box::new(SetTabColor(tab_id, None)),
                     true,
+                )
+            };
+            let fold_depth = source_entity
+                .upgrade()
+                .and_then(|fulgur| {
+                    let fulgur = fulgur.read(cx);
+                    fulgur
+                        .editor_tab(tab_id, cx)
+                        .map(|editor_tab| editor_tab.fold_depth(cx))
+                })
+                .unwrap_or(0);
+            let this = if fold_depth == 0 {
+                this.menu_with_disabled(
+                    crate::fulgur::i18n::text("Folding"),
+                    Box::new(NoneAction),
+                    true,
+                )
+            } else {
+                this.submenu(
+                    crate::fulgur::i18n::text("Folding"),
+                    window,
+                    cx,
+                    move |sub, _window, _cx| {
+                        folding_popup_menu(sub, fold_depth, false, |command| {
+                            Box::new(FoldTab(tab_id, command))
+                        })
+                    },
                 )
             };
             this.separator()

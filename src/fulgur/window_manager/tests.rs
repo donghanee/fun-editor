@@ -1,5 +1,5 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
-use super::WindowManager;
+use super::{WindowManager, mount_fulgur_window};
 use crate::fulgur::WindowInit;
 use crate::fulgur::shared_state::AppNotification;
 use crate::fulgur::ui::command_palette::{CommandPaletteEvent, PaletteCommand};
@@ -9,16 +9,17 @@ use crate::fulgur::{
     editor_tab::TabLocation,
     shared_state::SharedAppState,
     state::{StateDb, StateWriter},
+    sync::ssh::url::RemoteSpec,
 };
+use crate::test_support::open_test_window_with;
 use gpui_kit::base::actions::{Cancel, Confirm};
 use gpui_kit::component::{WindowExt, input::InputEvent, notification::NotificationType};
 use gpui_kit::{
-    Action, AnyWindowHandle, AppContext, BorrowAppContext, Bounds, Entity, Modifiers, Pixels,
-    SharedString, TestAppContext, VisualTestContext, WindowId, WindowOptions,
+    Action, AnyWindowHandle, BorrowAppContext, Bounds, Entity, EntityId, Modifiers, Pixels,
+    SharedString, TestAppContext, VisualTestContext, WeakEntity, WindowId, WindowOptions,
 };
 use parking_lot::Mutex;
 use std::{
-    cell::RefCell,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -53,12 +54,13 @@ fn install_ephemeral_fallback_writer(cx: &mut TestAppContext, path: &Path) {
     let db = StateDb::open_or_fallback(path).expect("open fallback state database");
     cx.update(|cx| {
         cx.update_global::<SharedAppState, _>(|shared, _| {
-            shared.state_writer = Arc::new(StateWriter::new(Some(db)));
+            shared.state_writer =
+                Arc::new(StateWriter::new(Some(db), shared.notification_tx.clone()));
         });
     });
 }
 
-/// Open a window that owns a `Fulgur` entity and return both identifiers.
+/// Open a window mounted the way production mounts one, registered with the `WindowManager`.
 ///
 /// ### Arguments
 /// - `cx`: The GPUI test application context used to open the window.
@@ -66,31 +68,11 @@ fn install_ephemeral_fallback_writer(cx: &mut TestAppContext, path: &Path) {
 /// ### Returns
 /// - `(WindowId, Entity<Fulgur>)`: The window ID and the associated `Fulgur` entity.
 fn open_window_with_fulgur(cx: &mut TestAppContext) -> (WindowId, Entity<Fulgur>) {
-    let window_id_slot: RefCell<Option<WindowId>> = RefCell::new(None);
-    let fulgur_slot: RefCell<Option<Entity<Fulgur>>> = RefCell::new(None);
-    cx.update(|cx| {
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            let window_id = window.window_handle().window_id();
-            let fulgur = Fulgur::new(window, cx, window_id, WindowInit::Empty);
-            let root = cx.new(|cx| gpui_kit::component::Root::new(fulgur.clone(), window, cx));
-            let close_target = fulgur.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                close_target.update(cx, |this, cx| this.on_window_close_requested(window, cx))
-            });
-            *window_id_slot.borrow_mut() = Some(window_id);
-            *fulgur_slot.borrow_mut() = Some(fulgur.clone());
-            root
-        })
-        .expect("failed to open test window");
+    let (window, fulgur) = open_test_window_with(cx, WindowOptions::default(), |window, cx| {
+        let (fulgur, root) = mount_fulgur_window(window, cx, WindowInit::Empty, |_, _| {});
+        (root, fulgur)
     });
-    (
-        window_id_slot
-            .into_inner()
-            .expect("failed to capture test window id"),
-        fulgur_slot
-            .into_inner()
-            .expect("failed to capture test Fulgur entity"),
-    )
+    (window.window_id(), fulgur)
 }
 
 /// Build an OS-agnostic temporary path for file lookup tests.
@@ -102,24 +84,6 @@ fn open_window_with_fulgur(cx: &mut TestAppContext) -> (WindowId, Entity<Fulgur>
 /// - `PathBuf`: A path rooted under `std::env::temp_dir()`.
 fn temp_test_path(file_name: &str) -> PathBuf {
     std::env::temp_dir().join(file_name)
-}
-
-/// Register a window entity inside the global `WindowManager`.
-///
-/// ### Arguments
-/// - `cx`: The GPUI test application context.
-/// - `window_id`: The ID of the window to register.
-/// - `fulgur`: The `Fulgur` entity associated with the window.
-fn register_window_in_global_manager(
-    cx: &mut TestAppContext,
-    window_id: WindowId,
-    fulgur: &Entity<Fulgur>,
-) {
-    cx.update(|cx| {
-        cx.update_global::<WindowManager, _>(|manager, _| {
-            manager.register(window_id, fulgur.downgrade());
-        });
-    });
 }
 
 /// Invoke `on_window_close_requested` against a specific window in tests.
@@ -362,6 +326,43 @@ fn test_register_unregister_and_focus_tracking(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn test_window_iteration_follows_registration_order_across_unregister(cx: &mut TestAppContext) {
+    setup_test_globals(cx);
+    // Registered in reverse opening order so a map ordered by `WindowId` would also fail.
+    let windows: Vec<(WindowId, Entity<Fulgur>)> = (0..6)
+        .map(|_| open_window_with_fulgur(cx))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    cx.update(|_| {
+        let mut manager = WindowManager::new();
+        for (window_id, fulgur) in &windows {
+            manager.register(*window_id, fulgur.downgrade());
+        }
+        manager.unregister(windows[2].0);
+        let expected: Vec<WindowId> = windows
+            .iter()
+            .map(|(window_id, _)| *window_id)
+            .filter(|window_id| *window_id != windows[2].0)
+            .collect();
+        assert_eq!(manager.get_all_window_ids(), expected);
+        let entity_ids: Vec<EntityId> = manager
+            .get_all_windows()
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .map(|entity| entity.entity_id())
+            .collect();
+        let expected_entity_ids: Vec<EntityId> = windows
+            .iter()
+            .filter(|(window_id, _)| *window_id != windows[2].0)
+            .map(|(_, fulgur)| fulgur.entity_id())
+            .collect();
+        assert_eq!(entity_ids, expected_entity_ids);
+    });
+}
+
+#[gpui_kit::test]
 fn test_find_window_with_file_returns_other_window_with_matching_tab(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let (current_window_id, current_fulgur) = open_window_with_fulgur(cx);
@@ -433,7 +434,6 @@ fn test_on_window_close_requested_last_window_with_confirm_exit_blocks_close(
 ) {
     setup_test_globals(cx);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = true;
@@ -461,7 +461,6 @@ fn closing_a_window_warns_about_its_shell_even_when_quit_confirmation_is_off(
 
     setup_test_globals(cx);
     let (id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, id, &fulgur);
     let (connection, _output, _commands) = ShellConnection::fixture();
     cx.update(|cx| {
         fulgur.update(cx, |this, cx| {
@@ -497,7 +496,6 @@ fn test_on_window_close_requested_last_window_without_confirm_exit_closes_and_un
 ) {
     setup_test_globals(cx);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = false;
@@ -520,10 +518,8 @@ fn test_on_window_close_requested_non_last_window_closes_even_with_confirm_exit_
     cx: &mut TestAppContext,
 ) {
     setup_test_globals(cx);
-    let (window_id_one, fulgur_one) = open_window_with_fulgur(cx);
+    let (window_id_one, _fulgur_one) = open_window_with_fulgur(cx);
     let (window_id_two, fulgur_two) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id_one, &fulgur_one);
-    register_window_in_global_manager(cx, window_id_two, &fulgur_two);
     cx.update(|cx| {
         fulgur_two.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = true;
@@ -550,7 +546,6 @@ fn test_ephemeral_session_warns_and_blocks_the_first_close(cx: &mut TestAppConte
     let state_path = dir.path().join("state.db");
     install_ephemeral_fallback_writer(cx, &state_path);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     let handle = cx.update(|cx| {
         let handle = cx
             .windows()
@@ -604,7 +599,6 @@ fn test_ephemeral_session_quit_allows_a_second_attempt(cx: &mut TestAppContext) 
     let dir = tempfile::tempdir().expect("create temp directory");
     install_ephemeral_fallback_writer(cx, &dir.path().join("state.db"));
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = false;
@@ -625,7 +619,6 @@ fn test_ephemeral_session_quit_allows_a_second_attempt(cx: &mut TestAppContext) 
 fn test_native_window_close_runs_the_guarded_close_lifecycle(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = false;
@@ -656,7 +649,6 @@ fn test_native_window_close_runs_the_guarded_close_lifecycle(cx: &mut TestAppCon
 fn test_close_window_action_runs_the_guarded_close_lifecycle(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = false;
@@ -700,7 +692,6 @@ fn test_close_window_action_runs_the_guarded_close_lifecycle(cx: &mut TestAppCon
 fn test_close_window_palette_command_runs_the_guarded_close_lifecycle(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = false;
@@ -739,13 +730,65 @@ fn test_close_window_palette_command_runs_the_guarded_close_lifecycle(cx: &mut T
     });
 }
 
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn test_classic_title_bar_close_button_runs_the_guarded_close_lifecycle(cx: &mut TestAppContext) {
+    use crate::fulgur::settings::TitleBarStyle;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Decorations, Tiling};
+
+    setup_test_globals(cx);
+    cx.update(|cx| {
+        cx.update_global::<SharedAppState, _>(|shared, _| {
+            shared.settings.app_settings.title_bar_style = TitleBarStyle::Classic;
+        });
+    });
+    let (first_id, first) = open_window_with_fulgur(cx);
+    let (_second_id, _second) = open_window_with_fulgur(cx);
+    let classic = first.read_with(cx, |this, _| {
+        !this.settings.app_settings.uses_unified_title_bar()
+    });
+    assert!(classic, "the test settings must use the classic title bar");
+    dirty_every_tab(cx, first_id, &first, "unsaved classic title bar text");
+    let handle = find_window_handle(cx, first_id).expect("test window should be open");
+    cx.simulate_window_decorations_change(
+        handle,
+        Decorations::Client {
+            tiling: Tiling::default(),
+        },
+    );
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        handle
+            .update(cx, |_, window, cx| window.click("close", cx))
+            .expect("click the classic title bar close button");
+    });
+    cx.run_until_parked();
+
+    assert!(
+        find_window_handle(cx, first_id).is_some(),
+        "the close button must not remove a window with unsaved changes"
+    );
+    assert!(
+        window_has_dialog(cx, first_id),
+        "the close button must ask about unsaved changes"
+    );
+    cx.update(|cx| {
+        assert_eq!(
+            cx.global::<WindowManager>().window_count(),
+            2,
+            "the window must stay registered while the prompt is open"
+        );
+    });
+}
+
 #[gpui_kit::test]
 fn test_quit_action_without_focused_element_reaches_persistence_gate(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let dir = tempfile::tempdir().expect("create temp directory");
     install_ephemeral_fallback_writer(cx, &dir.path().join("state.db"));
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = false;
@@ -790,8 +833,6 @@ fn test_quit_warns_for_large_dirty_file_in_other_window_and_cancel_aborts(cx: &m
     setup_test_globals(cx);
     let (initiator_window_id, initiator) = open_window_with_fulgur(cx);
     let (dirty_window_id, dirty_window) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, initiator_window_id, &initiator);
-    register_window_in_global_manager(cx, dirty_window_id, &dirty_window);
 
     cx.update(|cx| {
         initiator.update(cx, |this, _| {
@@ -867,7 +908,8 @@ fn install_file_backed_writer(cx: &mut TestAppContext, path: &Path) {
     let db = StateDb::open(path).expect("open file-backed state database");
     cx.update(|cx| {
         cx.update_global::<SharedAppState, _>(|shared, _| {
-            shared.state_writer = Arc::new(StateWriter::new(Some(db)));
+            shared.state_writer =
+                Arc::new(StateWriter::new(Some(db), shared.notification_tx.clone()));
         });
     });
 }
@@ -1052,10 +1094,8 @@ fn test_closing_non_last_window_with_unsaved_tab_prompts_and_cancel_keeps_it(
     cx: &mut TestAppContext,
 ) {
     setup_test_globals(cx);
-    let (window_id_one, fulgur_one) = open_window_with_fulgur(cx);
+    let (_window_id_one, _fulgur_one) = open_window_with_fulgur(cx);
     let (window_id_two, fulgur_two) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id_one, &fulgur_one);
-    register_window_in_global_manager(cx, window_id_two, &fulgur_two);
     dirty_every_tab(cx, window_id_two, &fulgur_two, "unsaved notes");
 
     assert!(
@@ -1098,10 +1138,8 @@ fn test_confirming_every_prompt_closes_window_and_drops_it_from_the_session(
     let dir = tempfile::tempdir().expect("create temp directory");
     let state_path = dir.path().join("state.db");
     install_file_backed_writer(cx, &state_path);
-    let (window_id_one, fulgur_one) = open_window_with_fulgur(cx);
+    let (_window_id_one, fulgur_one) = open_window_with_fulgur(cx);
     let (window_id_two, fulgur_two) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id_one, &fulgur_one);
-    register_window_in_global_manager(cx, window_id_two, &fulgur_two);
     let handle_two = find_window_handle(cx, window_id_two).expect("second window");
     cx.update(|cx| {
         handle_two
@@ -1153,10 +1191,8 @@ fn test_confirming_every_prompt_closes_window_and_drops_it_from_the_session(
 #[gpui_kit::test]
 fn test_closing_non_last_window_with_persistence_off_skips_the_prompt(cx: &mut TestAppContext) {
     setup_test_globals(cx);
-    let (window_id_one, fulgur_one) = open_window_with_fulgur(cx);
+    let (_window_id_one, _fulgur_one) = open_window_with_fulgur(cx);
     let (window_id_two, fulgur_two) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id_one, &fulgur_one);
-    register_window_in_global_manager(cx, window_id_two, &fulgur_two);
     cx.update(|cx| {
         fulgur_two.update(cx, |this, _| {
             this.settings.app_settings.persist_unsaved_buffers = false;
@@ -1175,10 +1211,8 @@ fn test_closing_window_with_large_untitled_tab_saves_it_as_then_closes(cx: &mut 
     setup_test_globals(cx);
     let dir = tempfile::tempdir().expect("create temp directory");
     let destination = dir.path().join("pasted.txt");
-    let (window_id_one, fulgur_one) = open_window_with_fulgur(cx);
+    let (_window_id_one, _fulgur_one) = open_window_with_fulgur(cx);
     let (window_id_two, fulgur_two) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id_one, &fulgur_one);
-    register_window_in_global_manager(cx, window_id_two, &fulgur_two);
     dirty_first_tab_as_large(cx, window_id_two, &fulgur_two, TabLocation::Untitled);
 
     assert!(!invoke_window_close_requested(
@@ -1215,10 +1249,8 @@ fn test_ephemeral_non_last_window_with_large_dirty_file_force_closes_on_second_a
     setup_test_globals(cx);
     let dir = tempfile::tempdir().expect("create temp directory");
     install_ephemeral_fallback_writer(cx, &dir.path().join("state.db"));
-    let (window_id_one, fulgur_one) = open_window_with_fulgur(cx);
+    let (_window_id_one, _fulgur_one) = open_window_with_fulgur(cx);
     let (window_id_two, fulgur_two) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id_one, &fulgur_one);
-    register_window_in_global_manager(cx, window_id_two, &fulgur_two);
     dirty_first_tab_as_large_local_file(
         cx,
         window_id_two,
@@ -1265,7 +1297,6 @@ fn test_closing_last_window_with_large_dirty_file_confirms_quit_without_repeatin
 ) {
     setup_test_globals(cx);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     cx.update(|cx| {
         fulgur.update(cx, |this, _| {
             this.settings.app_settings.confirm_exit = true;
@@ -1295,12 +1326,53 @@ fn test_closing_last_window_with_large_dirty_file_confirms_quit_without_repeatin
 }
 
 #[gpui_kit::test]
+fn test_confirming_quit_persists_session_with_confirm_exit_enabled(cx: &mut TestAppContext) {
+    setup_test_globals(cx);
+    let dir = tempfile::tempdir().expect("create temp directory");
+    let state_path = dir.path().join("state.db");
+    install_file_backed_writer(cx, &state_path);
+    cx.update(Fulgur::register_app_quit_state_save);
+    let (window_id, fulgur) = open_window_with_fulgur(cx);
+    cx.update(|cx| {
+        fulgur.update(cx, |this, _| {
+            this.settings.app_settings.confirm_exit = true;
+        });
+    });
+    dirty_every_tab(cx, window_id, &fulgur, "saved on confirmed quit");
+
+    invoke_quit(cx, window_id, &fulgur);
+    cx.run_until_parked();
+    assert!(
+        window_has_dialog(cx, window_id),
+        "Quit with confirm_exit enabled must open the confirmation dialog"
+    );
+
+    dispatch_dialog_action(cx, window_id, Confirm { secondary: false });
+    cx.update(|_| {});
+
+    let persisted = StateDb::open(&state_path)
+        .expect("reopen the state database")
+        .load()
+        .expect("load the persisted session");
+    let contents: Vec<String> = persisted
+        .windows
+        .iter()
+        .flat_map(|window| &window.tabs)
+        .filter_map(|tab| Some(tab.content.as_ref()?.to_text().into_owned()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec!["saved on confirmed quit"],
+        "confirming Quit must persist the session cleanly"
+    );
+}
+
+#[gpui_kit::test]
 fn test_successful_state_save_clears_the_force_close_escape(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let dir = tempfile::tempdir().expect("create temp directory");
     install_ephemeral_fallback_writer(cx, &dir.path().join("first-broken.db"));
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
 
     assert!(
         !invoke_quit_persistence_gate(cx, window_id, &fulgur),
@@ -1318,8 +1390,7 @@ fn test_successful_state_save_clears_the_force_close_escape(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn test_notification_consumer_delivers_channel_notifications_to_window(cx: &mut TestAppContext) {
     setup_test_globals(cx);
-    let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
+    let (window_id, _fulgur) = open_window_with_fulgur(cx);
 
     cx.update(|cx| {
         crate::fulgur::shared_state::spawn_notification_consumer(cx);
@@ -1361,9 +1432,7 @@ fn test_do_open_file_does_not_open_duplicate_when_file_exists_in_another_window(
 ) {
     setup_test_globals(cx);
     let (current_window_id, current_fulgur) = open_window_with_fulgur(cx);
-    let (other_window_id, other_fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, current_window_id, &current_fulgur);
-    register_window_in_global_manager(cx, other_window_id, &other_fulgur);
+    let (_other_window_id, other_fulgur) = open_window_with_fulgur(cx);
     let shared_path = temp_test_path("fulgur_cross_window_existing_file.rs");
     cx.update(|cx| {
         other_fulgur.update(cx, |fulgur, cx| {
@@ -1394,8 +1463,6 @@ fn test_dock_activate_tab_transfers_active_tab_to_other_window(cx: &mut TestAppC
     setup_test_globals(cx);
     let (current_window_id, current_fulgur) = open_window_with_fulgur(cx);
     let (other_window_id, other_fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, current_window_id, &current_fulgur);
-    register_window_in_global_manager(cx, other_window_id, &other_fulgur);
     let target_path = temp_test_path("fulgur_dock_focus_transfer.rs");
     cx.update(|cx| {
         for handle in cx.windows() {
@@ -1439,8 +1506,6 @@ fn test_dock_activate_tab_by_title_transfers_active_tab_to_other_window(cx: &mut
     setup_test_globals(cx);
     let (current_window_id, current_fulgur) = open_window_with_fulgur(cx);
     let (other_window_id, other_fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, current_window_id, &current_fulgur);
-    register_window_in_global_manager(cx, other_window_id, &other_fulgur);
     let target_title: SharedString = "cross-window-title-target".into();
     cx.update(|cx| {
         for handle in cx.windows() {
@@ -1534,7 +1599,6 @@ fn test_publish_window_menu_tabs_stores_only_changes(cx: &mut TestAppContext) {
 fn test_process_window_state_updates_publishes_menu_tabs_on_tab_change(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
 
     invoke_process_window_state_updates(cx, window_id, &fulgur);
     let initial_snapshot = cx.update(|cx| {
@@ -1599,8 +1663,6 @@ fn test_app_quit_persists_unsaved_buffers_of_every_window(cx: &mut TestAppContex
     cx.update(Fulgur::register_app_quit_state_save);
     let (window_id_one, fulgur_one) = open_window_with_fulgur(cx);
     let (window_id_two, fulgur_two) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id_one, &fulgur_one);
-    register_window_in_global_manager(cx, window_id_two, &fulgur_two);
     dirty_every_tab(cx, window_id_one, &fulgur_one, "typed before logout");
     dirty_every_tab(cx, window_id_two, &fulgur_two, "typed before restart");
 
@@ -1632,7 +1694,6 @@ fn test_app_quit_without_windows_keeps_the_persisted_session(cx: &mut TestAppCon
     install_file_backed_writer(cx, &state_path);
     cx.update(Fulgur::register_app_quit_state_save);
     let (window_id, fulgur) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, window_id, &fulgur);
     dirty_every_tab(cx, window_id, &fulgur, "saved when the last window closed");
     cx.update(|cx| {
         let handle = cx
@@ -1668,7 +1729,6 @@ fn test_move_tab_to_new_window_drops_source_tab_only_once_the_window_opened(
 ) {
     setup_test_globals(cx);
     let (source_window_id, source) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, source_window_id, &source);
     let source_handle = find_window_handle(cx, source_window_id).expect("source window");
     cx.update(|cx| {
         source_handle
@@ -1742,7 +1802,6 @@ fn test_moving_the_only_tab_away_unregisters_the_emptied_window_and_keeps_the_se
     install_file_backed_writer(cx, &state_path);
     cx.update(Fulgur::register_app_quit_state_save);
     let (source_window_id, source) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, source_window_id, &source);
     dirty_every_tab(cx, source_window_id, &source, "moved notes");
     let moved_tab_id = cx.update(|cx| source.read(cx).tabs[0].read(cx).id());
 
@@ -1826,10 +1885,8 @@ fn test_window_removed_outside_the_close_lifecycle_is_unregistered(cx: &mut Test
 
     setup_test_globals(cx);
     cx.update(WindowManager::register_window_closed_cleanup);
-    let (removed_window_id, removed) = open_window_with_fulgur(cx);
-    let (remaining_window_id, remaining) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, removed_window_id, &removed);
-    register_window_in_global_manager(cx, remaining_window_id, &remaining);
+    let (removed_window_id, _removed) = open_window_with_fulgur(cx);
+    let (remaining_window_id, _remaining) = open_window_with_fulgur(cx);
     cx.update(|cx| {
         cx.update_global::<WindowManager, _>(|manager, _| {
             manager.publish_window_menu_tabs(
@@ -1872,9 +1929,7 @@ fn test_window_removed_outside_the_close_lifecycle_is_unregistered(cx: &mut Test
 fn test_window_count_ignores_windows_whose_fulgur_was_released(cx: &mut TestAppContext) {
     setup_test_globals(cx);
     let (released_window_id, released) = open_window_with_fulgur(cx);
-    let (remaining_window_id, remaining) = open_window_with_fulgur(cx);
-    register_window_in_global_manager(cx, released_window_id, &released);
-    register_window_in_global_manager(cx, remaining_window_id, &remaining);
+    let (remaining_window_id, _remaining) = open_window_with_fulgur(cx);
     drop(released);
 
     let handle = find_window_handle(cx, released_window_id).expect("the window to remove");
@@ -1898,4 +1953,118 @@ fn test_window_count_ignores_windows_whose_fulgur_was_released(cx: &mut TestAppC
         );
         assert_eq!(manager.get_window_name(remaining_window_id), None);
     });
+}
+
+/// Build the remote location used by the cross-window remote lookup tests.
+///
+/// ### Returns
+/// - `RemoteSpec`: A remote file with its user resolved
+fn shared_remote_spec() -> RemoteSpec {
+    RemoteSpec {
+        profile_id: None,
+        profile_read_only: false,
+        host: "nas".to_string(),
+        port: 22,
+        user: Some("alice".to_string()),
+        path: "/etc/app.conf".to_string(),
+        password_in_url: None,
+    }
+}
+
+/// Point the first tab of a window at a remote location.
+///
+/// ### Arguments
+/// - `cx`: The GPUI test application context
+/// - `fulgur`: The window whose first tab is updated
+/// - `spec`: The remote location to assign
+fn set_first_tab_remote(cx: &mut TestAppContext, fulgur: &Entity<Fulgur>, spec: &RemoteSpec) {
+    cx.update(|cx| {
+        fulgur.update(cx, |fulgur, cx| {
+            let tab = fulgur
+                .tabs
+                .first()
+                .expect("expected initial editor tab")
+                .clone();
+            tab.update(cx, |tab, _| {
+                if let Some(editor) = tab.as_editor_mut() {
+                    editor.location = TabLocation::Remote(spec.clone());
+                }
+            });
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn test_find_window_with_remote_spec_matches_other_windows_only(cx: &mut TestAppContext) {
+    setup_test_globals(cx);
+    let (current_window_id, current_fulgur) = open_window_with_fulgur(cx);
+    let (other_window_id, other_fulgur) = open_window_with_fulgur(cx);
+    let spec = shared_remote_spec();
+    set_first_tab_remote(cx, &other_fulgur, &spec);
+    cx.update(|cx| {
+        let mut manager = WindowManager::new();
+        manager.register(current_window_id, current_fulgur.downgrade());
+        manager.register(other_window_id, other_fulgur.downgrade());
+        assert_eq!(
+            manager.find_window_with_remote_spec(&spec, current_window_id, cx),
+            Some(other_window_id)
+        );
+        assert_eq!(
+            manager.find_window_with_remote_spec(&spec, other_window_id, cx),
+            None,
+            "the current window must be ignored during cross-window lookup"
+        );
+        let other_user = RemoteSpec {
+            user: Some("bob".to_string()),
+            ..shared_remote_spec()
+        };
+        assert_eq!(
+            manager.find_window_with_remote_spec(&other_user, current_window_id, cx),
+            None,
+            "the same path under another login is a different file"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn test_do_open_remote_file_does_not_open_duplicate_when_open_in_another_window(
+    cx: &mut TestAppContext,
+) {
+    setup_test_globals(cx);
+    let (current_window_id, current_fulgur) = open_window_with_fulgur(cx);
+    let (_other_window_id, other_fulgur) = open_window_with_fulgur(cx);
+    let spec = shared_remote_spec();
+    set_first_tab_remote(cx, &other_fulgur, &spec);
+    let tab_count_before = cx.update(|cx| current_fulgur.read(cx).tabs.len());
+
+    let displayed = cx.update(|cx| {
+        let handle = cx
+            .windows()
+            .into_iter()
+            .find(|handle| handle.window_id() == current_window_id)
+            .expect("failed to locate target test window by id");
+        handle
+            .update(cx, |_, window, cx| {
+                current_fulgur.update(cx, |this, cx| {
+                    this.do_open_remote_file(window, cx, spec.clone());
+                });
+                window.notifications(cx).len()
+            })
+            .expect("failed to run do_open_remote_file on test window")
+    });
+    cx.run_until_parked();
+
+    let (tab_count_after, connection_started) = cx.update(|cx| {
+        let fulgur = current_fulgur.read(cx);
+        (
+            fulgur.tabs.len(),
+            fulgur.last_failed_remote_open_url.is_some(),
+        )
+    });
+    assert_eq!(tab_count_after, tab_count_before);
+    assert!(
+        !connection_started,
+        "a remote file open in another window must not be loaded again"
+    );
+    assert_eq!(displayed, 1, "the user must be told where the file is open");
 }

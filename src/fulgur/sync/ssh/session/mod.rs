@@ -3,6 +3,7 @@ mod authenticate;
 mod host_key;
 mod host_patterns;
 mod identities;
+mod known_hosts;
 mod paths;
 mod ssh_config;
 
@@ -18,6 +19,7 @@ use super::url::{RemoteSpec, format_host_for_url};
 use authenticate::authenticate;
 use host_key::check_host_key;
 use host_patterns::hostkey_method_preferences_from_known_hosts;
+use known_hosts::KnownHostsStore;
 use ssh2::Session;
 use std::fmt;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -182,9 +184,12 @@ fn establish_session(
     let socket = open_tcp_stream(&target.host, target.port)?;
 
     let mut session = Session::new().map_err(|e| SshError::ConnectionFailed(e.to_string()))?;
-    if let Some(hostkey_prefs) =
-        hostkey_method_preferences_from_known_hosts(&target.host, target.port)
-    {
+    let known_hosts_store = KnownHostsStore::load();
+    if let Some(hostkey_prefs) = hostkey_method_preferences_from_known_hosts(
+        known_hosts_store.entries(),
+        &target.host,
+        target.port,
+    ) {
         let _ = session.method_pref(ssh2::MethodType::HostKey, &hostkey_prefs);
     }
     session.set_timeout(SESSION_TIMEOUT_MS);
@@ -196,9 +201,18 @@ fn establish_session(
     session
         .handshake()
         .map_err(|e| SshError::ConnectionFailed(e.to_string()))?;
-    log::debug!("SSH handshake with {target} completed");
+    log::debug!(
+        "SSH handshake with {target} completed (kex: {})",
+        session.methods(ssh2::MethodType::Kex).unwrap_or("unknown")
+    );
 
-    check_host_key(&session, &target.host, target.port, host_key_cb)?;
+    check_host_key(
+        &session,
+        &target.host,
+        target.port,
+        &known_hosts_store,
+        host_key_cb,
+    )?;
 
     let home = home_dir().ok();
     let auth = authenticate(

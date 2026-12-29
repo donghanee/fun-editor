@@ -1,7 +1,9 @@
 use fulgur::fulgur::sync::synchronization::{
     SynchronizationError, SynchronizationStatus, handle_ureq_error,
 };
+use fulgur::fulgur::utils::http_agent::new_http_agent;
 use std::io;
+use std::time::Duration;
 
 // Helper to create mock ureq errors for testing
 fn mock_io_error(kind: io::ErrorKind) -> ureq::Error {
@@ -81,6 +83,55 @@ fn test_handle_ureq_error_io_connection_aborted() {
 }
 
 #[test]
+fn test_handle_ureq_error_io_network_down_is_a_connection_failure() {
+    // An offline launch (Wi-Fi not up yet) surfaces as one of these kinds; they
+    // must map to a transient error so the initial synchronization is retried.
+    for kind in [
+        io::ErrorKind::NetworkUnreachable,
+        io::ErrorKind::NetworkDown,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NotConnected,
+    ] {
+        let result = handle_ureq_error(mock_io_error(kind), "Test context");
+        assert!(
+            matches!(result, SynchronizationError::ConnectionFailed),
+            "{kind:?} should map to ConnectionFailed, got {result:?}"
+        );
+        assert!(result.is_transient());
+    }
+}
+
+#[test]
+fn test_handle_ureq_error_unclassified_io_kinds_are_retried() {
+    // A resolver failure (EAI_NONAME offline on macOS, EAI_AGAIN before the
+    // network is up on Linux) and a peer disconnect reach the client as I/O
+    // kinds outside the connection list; they must not end the initial sync.
+    for kind in [io::ErrorKind::Other, io::ErrorKind::UnexpectedEof] {
+        let result = handle_ureq_error(mock_io_error(kind), "Test context");
+        assert!(
+            result.is_transient(),
+            "{kind:?} should be retried, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_handle_ureq_error_real_resolver_failure_is_retried() {
+    // `.invalid` never resolves (RFC 6761), so this exercises the real
+    // resolver error path, online or offline.
+    let agent = new_http_agent(None, Some(Duration::from_secs(10)));
+    let error = agent
+        .get("http://fulgur-sync-test.invalid/")
+        .call()
+        .expect_err("an .invalid host must not resolve");
+    let result = handle_ureq_error(error, "Test context");
+    assert!(
+        result.is_transient(),
+        "a resolver failure should be retried, got {result:?}"
+    );
+}
+
+#[test]
 fn test_handle_ureq_error_io_addr_not_available() {
     let error = mock_io_error(io::ErrorKind::AddrNotAvailable);
     let result = handle_ureq_error(error, "Test context");
@@ -150,6 +201,10 @@ fn test_sync_status_from_error_other_variants() {
         SynchronizationError::CompressionFailed,
         SynchronizationError::ContentMissing,
         SynchronizationError::ContentTooLarge {
+            file_size: 2048,
+            max_size: 1024,
+        },
+        SynchronizationError::ContentTooCompressible {
             file_size: 2048,
             max_size: 1024,
         },
@@ -294,6 +349,13 @@ fn test_sync_error_display_all_simple_variants() {
                 max_size: 0,
             },
             "File is too large to share (rejected by server)",
+        ),
+        (
+            SynchronizationError::ContentTooCompressible {
+                file_size: 2048,
+                max_size: 1024,
+            },
+            "File is too repetitive to share (2 KB): it compresses so well that receivers only accept 1 KB of it",
         ),
         (
             SynchronizationError::DeviceIdsMissing,

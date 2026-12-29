@@ -6,7 +6,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 /// Schema version this build expects. Bumping it requires appending a step to
 /// `MIGRATIONS`; the existing steps must never be edited.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Ordered schema migrations. Index `n` upgrades `user_version` from `n` to
 /// `n + 1`, so a fresh database runs every step in order.
@@ -17,6 +17,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/004_remote_history.sql"),
     include_str!("migrations/005_workspace.sql"),
     include_str!("migrations/006_tab_position.sql"),
+    include_str!("migrations/007_device_key_pins.sql"),
+    include_str!("migrations/008_tab_line_ending.sql"),
 ];
 
 /// How long a connection waits for a lock held by another connection.
@@ -160,7 +162,7 @@ mod tests {
     #[test]
     fn expected_tables_exist_after_migration() {
         let conn = migrated_connection();
-        for table in ["windows", "tabs", "remote_history"] {
+        for table in ["windows", "tabs", "remote_history", "device_key_pins"] {
             let count: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -293,6 +295,91 @@ mod tests {
             .query_row("SELECT count(*) FROM remote_history", [], |row| row.get(0))
             .expect("count remote history rows");
         assert_eq!(urls, 0, "the remote history must start empty");
+    }
+
+    #[test]
+    fn upgrading_from_version_four_keeps_the_remote_history_and_starts_with_no_pins() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory database");
+        apply_pragmas(&conn).expect("apply pragmas");
+        for migration in &super::MIGRATIONS[..4] {
+            conn.execute_batch(migration)
+                .expect("apply the first four migrations");
+        }
+        conn.pragma_update(None, "user_version", 4)
+            .expect("record version four");
+        conn.execute(
+            "INSERT INTO remote_history (url, position) VALUES ('ssh://host/', 0)",
+            [],
+        )
+        .expect("seed a version four history entry");
+
+        assert!(migrate(&mut conn).expect("migrate to the current version"));
+
+        let urls: i64 = conn
+            .query_row("SELECT count(*) FROM remote_history", [], |row| row.get(0))
+            .expect("count remote history rows");
+        assert_eq!(urls, 1, "the remote history must survive the migration");
+        let pins: i64 = conn
+            .query_row("SELECT count(*) FROM device_key_pins", [], |row| row.get(0))
+            .expect("count device key pins");
+        assert_eq!(pins, 0, "no device key is trusted before the first sight");
+    }
+
+    #[test]
+    fn upgrading_from_version_five_leaves_existing_tabs_without_a_line_ending() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory database");
+        apply_pragmas(&conn).expect("apply pragmas");
+        for migration in &super::MIGRATIONS[..5] {
+            conn.execute_batch(migration)
+                .expect("apply the first five migrations");
+        }
+        conn.pragma_update(None, "user_version", 5)
+            .expect("record version five");
+        conn.execute_batch(
+            "INSERT INTO windows (id, position, bounds_state, bounds_x, bounds_y, bounds_width, bounds_height)
+             VALUES (1, 0, 'Windowed', 0.0, 0.0, 100.0, 100.0);
+             INSERT INTO tabs (window_id, id, position, title, log_view) VALUES (1, 0, 0, 'a.txt', 0);",
+        )
+        .expect("seed a version five tab");
+
+        assert!(migrate(&mut conn).expect("migrate to the current version"));
+
+        let line_ending: Option<String> = conn
+            .query_row("SELECT line_ending FROM tabs WHERE id = 0", [], |row| {
+                row.get(0)
+            })
+            .expect("read the new line-ending column");
+        assert_eq!(
+            line_ending, None,
+            "existing buffers hold raw file text and must be normalized on restore"
+        );
+    }
+
+    #[test]
+    fn upgrade_from_fun_editor_six_preserves_workspace_and_tab_metadata() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pragmas(&conn).unwrap();
+        for migration in &super::MIGRATIONS[..6] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 6;
+             INSERT INTO workspace_items VALUES ('root', '/문서');
+             INSERT INTO windows (id, position, bounds_state, bounds_x, bounds_y, bounds_width, bounds_height)
+             VALUES (1, 0, 'Windowed', 0, 0, 100, 100);
+             INSERT INTO tabs (window_id, id, position, title, log_view, profile_id, profile_read_only, cursor_line, cursor_col, read_only)
+             VALUES (1, 5, 0, '문서.md', 0, 'ssh-A', 1, 8, 3, 1);"
+        ).unwrap();
+        assert!(migrate(&mut conn).unwrap());
+        assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+        let preserved: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace_items WHERE kind = 'root' AND item = '/문서')
+                AND EXISTS(SELECT 1 FROM tabs WHERE id = 5 AND profile_id = 'ssh-A' AND profile_read_only = 1
+                   AND cursor_line = 8 AND cursor_col = 3 AND read_only = 1 AND line_ending IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM device_key_pins)", [], |row| row.get(0)
+        ).unwrap();
+        assert!(preserved);
+        assert!(!migrate(&mut conn).unwrap());
     }
 
     #[test]

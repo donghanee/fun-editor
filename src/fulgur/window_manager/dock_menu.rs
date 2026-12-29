@@ -1,9 +1,41 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
 use super::WindowManager;
-use crate::fulgur::Fulgur;
+use crate::fulgur::{Fulgur, tab::Tab};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use gpui_kit::BorrowAppContext;
-use gpui_kit::{Context, Entity, WeakEntity, Window, WindowId};
+use gpui_kit::{App, Context, Entity, Window, WindowId};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::path::{Path, PathBuf};
+
+/// Get the file path a tab contributes to its menu snapshot
+///
+/// ### Arguments
+/// - `tab`: The tab to inspect
+///
+/// ### Returns
+/// - `Some(&Path)`: The file backing an editor tab
+/// - `None`: Untitled, remote and non-editor tabs
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn menu_tab_path(tab: &Tab) -> Option<&Path> {
+    tab.as_editor()
+        .and_then(|editor| editor.file_path())
+        .map(PathBuf::as_path)
+}
+
+/// Check whether a stored menu snapshot entry still describes a tab, without allocating
+///
+/// ### Arguments
+/// - `menu_tab`: The stored snapshot entry
+/// - `tab`: The live tab at the same position
+/// - `cx`: The application context, used to read a preview's source tab
+///
+/// ### Returns
+/// - `true`: The entry's path and title match the tab
+/// - `false`: The tab's path or title changed since the snapshot
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn menu_tab_matches(menu_tab: &super::system_menus::WindowMenuTab, tab: &Tab, cx: &App) -> bool {
+    menu_tab.path.as_deref() == menu_tab_path(tab) && menu_tab.title == tab.title(cx)
+}
 
 impl Fulgur {
     /// Publish this window's menu-relevant tab snapshot to the `WindowManager`.
@@ -14,27 +46,30 @@ impl Fulgur {
     pub(super) fn publish_window_menu_tabs_if_changed(&mut self, cx: &mut Context<Self>) {
         use super::system_menus::WindowMenuTab;
 
+        let unchanged = cx
+            .global::<WindowManager>()
+            .get_window_menu_tabs(self.window_id)
+            .is_some_and(|stored| {
+                stored.len() == self.tabs.len()
+                    && stored
+                        .iter()
+                        .zip(&self.tabs)
+                        .all(|(menu_tab, tab)| menu_tab_matches(menu_tab, tab.read(cx), cx))
+            });
+        if unchanged {
+            return;
+        }
         let tabs: Vec<WindowMenuTab> = self
             .tabs
             .iter()
             .map(|tab| {
                 let tab = tab.read(cx);
                 WindowMenuTab {
-                    path: tab
-                        .as_editor()
-                        .and_then(|editor| editor.file_path())
-                        .cloned(),
-                    title: tab.title(),
+                    path: menu_tab_path(tab).map(Path::to_path_buf),
+                    title: tab.title(cx),
                 }
             })
             .collect();
-        if cx
-            .global::<WindowManager>()
-            .get_window_menu_tabs(self.window_id)
-            == Some(tabs.as_slice())
-        {
-            return;
-        }
         cx.update_global::<WindowManager, _>(|manager, _| {
             manager.publish_window_menu_tabs(self.window_id, tabs);
         });
@@ -54,62 +89,7 @@ impl Fulgur {
         cx: &mut Context<Self>,
     ) {
         let path = action.0.clone();
-        if let Some(tab_index) = self.find_tab_by_path(&path, cx) {
-            self.set_active_tab(tab_index, window, cx);
-            self.focus_active_tab(window, cx);
-            cx.notify();
-            return;
-        }
-        let manager = cx.global::<WindowManager>();
-        let other_windows: Vec<WeakEntity<Fulgur>> = manager
-            .get_all_window_ids()
-            .into_iter()
-            .filter(|id| *id != self.window_id)
-            .filter_map(|id| manager.get_window(id))
-            .collect();
-        let mut target: Option<(WindowId, Entity<Fulgur>)> = None;
-        for weak in other_windows {
-            if let Some(entity) = weak.upgrade() {
-                let other = entity.read(cx);
-                if other.find_tab_by_path(&path, cx).is_some() {
-                    target = Some((other.window_id, entity.clone()));
-                    break;
-                }
-            }
-        }
-        if let Some((target_wid, target_entity)) = target {
-            cx.spawn_in(window, {
-                let path = path.clone();
-                async move |_this, async_window| {
-                    async_window
-                        .update(|_window, cx| {
-                            for handle in cx.windows() {
-                                if handle.window_id() == target_wid {
-                                    handle
-                                        .update(cx, |_, target_window, cx| {
-                                            target_entity.update(cx, |fulgur, cx| {
-                                                if let Some(tab_index) =
-                                                    fulgur.find_tab_by_path(&path, cx)
-                                                {
-                                                    fulgur.set_active_tab(
-                                                        tab_index,
-                                                        target_window,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                            target_window.activate_window();
-                                        })
-                                        .ok();
-                                    break;
-                                }
-                            }
-                        })
-                        .ok();
-                }
-            })
-            .detach();
-        }
+        self.activate_tab_matching(move |tab, _cx| tab.has_file_path(&path), window, cx);
     }
 
     /// Handle the `DockActivateTabByTitle` action: focus the tab with the given title,
@@ -126,69 +106,85 @@ impl Fulgur {
         cx: &mut Context<Self>,
     ) {
         let title = action.0.clone();
-        if let Some(tab_index) = self.tabs.iter().position(|t| t.read(cx).title() == title) {
+        self.activate_tab_matching(move |tab, cx| tab.title(cx) == title, window, cx);
+    }
+
+    /// Activate the first tab satisfying a predicate, searching this window first
+    ///
+    /// ### Arguments
+    /// - `matches`: The predicate identifying the tab to activate
+    /// - `window`: The current window
+    /// - `cx`: The application context
+    fn activate_tab_matching(
+        &mut self,
+        matches: impl Fn(&Tab, &App) -> bool + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab_index) = self.find_tab_matching(&matches, cx) {
             self.set_active_tab(tab_index, window, cx);
             self.focus_active_tab(window, cx);
             cx.notify();
             return;
         }
+        let Some((target_wid, target_entity)) = self.find_other_window_with_tab(&matches, cx)
+        else {
+            return;
+        };
+        cx.spawn_in(window, async move |_this, async_window| {
+            async_window
+                .update(|_window, cx| {
+                    let Some(handle) = cx
+                        .windows()
+                        .into_iter()
+                        .find(|handle| handle.window_id() == target_wid)
+                    else {
+                        return;
+                    };
+                    handle
+                        .update(cx, |_, target_window, cx| {
+                            target_entity.update(cx, |fulgur, cx| {
+                                if let Some(tab_index) = fulgur.find_tab_matching(&matches, cx) {
+                                    fulgur.set_active_tab(tab_index, target_window, cx);
+                                }
+                            });
+                            target_window.activate_window();
+                        })
+                        .ok();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Find another open window holding a tab that satisfies a predicate
+    ///
+    /// ### Arguments
+    /// - `matches`: The predicate identifying the wanted tab
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `Some((WindowId, Entity<Fulgur>))`: The first other window with a matching tab
+    /// - `None`: If no other live window holds a matching tab
+    fn find_other_window_with_tab(
+        &self,
+        matches: &impl Fn(&Tab, &App) -> bool,
+        cx: &App,
+    ) -> Option<(WindowId, Entity<Fulgur>)> {
         let manager = cx.global::<WindowManager>();
-        let other_windows: Vec<WeakEntity<Fulgur>> = manager
+        manager
             .get_all_window_ids()
             .into_iter()
             .filter(|id| *id != self.window_id)
-            .filter_map(|id| manager.get_window(id))
-            .collect();
-        let mut target: Option<(WindowId, Entity<Fulgur>)> = None;
-        for weak in other_windows {
-            if let Some(entity) = weak.upgrade() {
-                let other = entity.read(cx);
-                if other.tabs.iter().any(|t| t.read(cx).title() == title) {
-                    target = Some((other.window_id, entity.clone()));
-                    break;
-                }
-            }
-        }
-        if let Some((target_wid, target_entity)) = target {
-            cx.spawn_in(window, {
-                async move |_this, async_window| {
-                    async_window
-                        .update(|_window, cx| {
-                            for handle in cx.windows() {
-                                if handle.window_id() == target_wid {
-                                    handle
-                                        .update(cx, |_, target_window, cx| {
-                                            target_entity.update(cx, |fulgur, cx| {
-                                                if let Some(tab_index) = fulgur
-                                                    .tabs
-                                                    .iter()
-                                                    .position(|t| t.read(cx).title() == title)
-                                                {
-                                                    fulgur.set_active_tab(
-                                                        tab_index,
-                                                        target_window,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                            target_window.activate_window();
-                                        })
-                                        .ok();
-                                    break;
-                                }
-                            }
-                        })
-                        .ok();
-                }
-            })
-            .detach();
-        }
+            .filter_map(|id| manager.get_window(id)?.upgrade())
+            .find(|entity| entity.read(cx).find_tab_matching(matches, cx).is_some())
+            .map(|entity| (entity.read(cx).window_id, entity))
     }
 
     /// Process pending IPC commands forwarded by another Fulgur process
     ///
     /// Commands come from the Windows jump list ("new-tab", "new-window") and from
-    /// Linux launches without a file ("focus", already handled by activating the
+    /// launches without a file ("focus", already handled by activating the
     /// window). Drains the `pending_ipc_commands` queue and executes each command
     /// in this window, which `deliver_external_open_requests` has chosen.
     ///

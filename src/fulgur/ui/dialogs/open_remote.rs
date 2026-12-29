@@ -1,6 +1,5 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
-use std::{cell::Cell, rc::Rc};
-
+use crate::fulgur::ui::dialogs::initial_focus::OpenAlertDialogWithFocus;
 use gpui_kit::component::{
     WindowExt, button::ButtonVariant, dialog::DialogButtonProps, notification::NotificationType,
 };
@@ -48,16 +47,9 @@ impl Fulgur {
         let remembered_url = self.last_failed_remote_open_url.clone().unwrap_or_default();
         let combo = cx.new(|cx| RemoteUrlCombo::new(&remembered_url, window, cx));
         let combo_for_dialog = combo.clone();
-        // The builder runs on every render, and refocusing the input each time
-        // would pull the focus back from the history menu as soon as it opens.
-        let has_initialized_focus = Rc::new(Cell::new(false));
-        window.open_alert_dialog(cx, move |modal, window, cx| {
+        let initial_focus = combo.read(cx).input().read(cx).focus_handle(cx);
+        window.open_alert_dialog_with_focus(initial_focus, cx, move |modal, _window, cx| {
             let input = combo_for_dialog.read(cx).input().clone();
-            if !has_initialized_focus.get() {
-                let focus_handle = input.read(cx).focus_handle(cx);
-                window.focus(&focus_handle, cx);
-                has_initialized_focus.set(true);
-            }
             let entity_ok = entity.clone();
             modal
                 .title(
@@ -158,10 +150,8 @@ impl Fulgur {
         let entity = cx.entity().clone();
         let spec_for_ok = spec.clone();
 
-        window.open_alert_dialog(cx, move |modal, window, cx| {
-            let focus_handle = browser_input.read(cx).focus_handle(cx);
-            window.focus(&focus_handle, cx);
-
+        let initial_focus = browser_input.read(cx).focus_handle(cx);
+        window.open_alert_dialog_with_focus(initial_focus, cx, move |modal, _window, _cx| {
             let browser_for_ok = browser.clone();
             let spec_for_ok = spec_for_ok.clone();
             let entity_for_ok = entity.clone();
@@ -237,10 +227,12 @@ mod tests {
         Fulgur,
         ui::{
             dialogs::remote_url_combo::{FORGET_REMOTE_URL_BUTTON_ID, REMOTE_HISTORY_BUTTON_ID},
-            menus::build_default_key_bindings,
+            menus::ShowRemoteUrlHistory,
         },
     };
-    use crate::test_support::setup_fulgur_with_root as setup_fulgur;
+    use crate::test_support::{
+        bind_default_keys, press_action_in, setup_fulgur_with_root as setup_fulgur,
+    };
 
     /// Seed the remote history and open the URL dialog with the app keybindings.
     ///
@@ -257,7 +249,7 @@ mod tests {
     ) -> (Entity<InputState>, VisualTestContext) {
         let (fulgur, mut visual_cx) = setup_fulgur(cx);
         let input = visual_cx.update(|window, cx| {
-            cx.bind_keys(build_default_key_bindings());
+            bind_default_keys(cx);
             for url in urls {
                 Fulgur::record_remote_history_url((*url).to_string(), cx);
             }
@@ -401,7 +393,7 @@ mod tests {
     fn test_alt_down_opens_the_history_menu_from_the_input(cx: &mut TestAppContext) {
         let (input, mut visual_cx) =
             open_dialog_with_history(cx, &["ssh://older/", "ssh://newest/etc/hosts"]);
-        visual_cx.simulate_keystrokes("alt-down");
+        press_action_in(&mut visual_cx, &ShowRemoteUrlHistory);
         settle(&mut visual_cx);
         assert!(
             menu_shows_entry(&mut visual_cx, 1),

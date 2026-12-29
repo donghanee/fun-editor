@@ -33,11 +33,12 @@ impl Fulgur {
         let active_tab_id = editor_tab.id;
         let editor_focus = editor_tab.content.focus_handle(cx);
         let has_file = editor_tab.file_path().is_some();
+        let fold_depth = editor_tab.fold_depth(cx);
         let position = event.position;
 
         let menu = PopupMenu::build(window, cx, {
             let editor_focus = editor_focus.clone();
-            move |mut menu, _window, _cx| {
+            move |mut menu, window, cx| {
                 menu = menu.action_context(editor_focus);
                 if has_file {
                     menu = menu
@@ -47,23 +48,46 @@ impl Fulgur {
                         )
                         .separator();
                 }
-                menu.menu(
-                    crate::fulgur::i18n::text("Cut"),
-                    Box::new(gpui_kit::component::input::Cut),
-                )
-                .menu(
-                    crate::fulgur::i18n::text("Copy"),
-                    Box::new(gpui_kit::component::input::Copy),
-                )
-                .menu(
-                    crate::fulgur::i18n::text("Paste"),
-                    Box::new(gpui_kit::component::input::Paste),
-                )
-                .separator()
-                .menu(
-                    crate::fulgur::i18n::text("Select All"),
-                    Box::new(gpui_kit::component::input::SelectAll),
-                )
+                menu = menu
+                    .menu(
+                        crate::fulgur::i18n::text("Cut"),
+                        Box::new(gpui_kit::component::input::Cut),
+                    )
+                    .menu(
+                        crate::fulgur::i18n::text("Copy"),
+                        Box::new(gpui_kit::component::input::Copy),
+                    )
+                    .menu(
+                        crate::fulgur::i18n::text("Paste"),
+                        Box::new(gpui_kit::component::input::Paste),
+                    )
+                    .separator()
+                    .menu(
+                        crate::fulgur::i18n::text("Select All"),
+                        Box::new(gpui_kit::component::input::SelectAll),
+                    )
+                    .separator();
+                if fold_depth == 0 {
+                    menu.menu_with_disabled(
+                        crate::fulgur::i18n::text("Folding"),
+                        Box::new(ui::menus::NoneAction),
+                        true,
+                    )
+                } else {
+                    menu.submenu(
+                        crate::fulgur::i18n::text("Folding"),
+                        window,
+                        cx,
+                        move |submenu, _window, _cx| {
+                            ui::menus::folding_popup_menu(
+                                submenu,
+                                fold_depth,
+                                true,
+                                ui::menus::active_editor_fold_action,
+                            )
+                        },
+                    )
+                }
             }
         });
 
@@ -111,7 +135,7 @@ impl Fulgur {
         let menu = PopupMenu::build(window, cx, move |menu, _window, _cx| {
             menu.action_context(preview_focus)
                 .menu_with_enable(
-                    "Copy",
+                    crate::fulgur::i18n::text("Copy"),
                     Box::new(gpui_kit::component::input::Copy),
                     has_selection,
                 )
@@ -145,7 +169,7 @@ impl Fulgur {
     /// - `Some(Entity<TextViewState>)`: The state of the active preview, either a
     ///   dedicated preview tab or the inline panel of a markdown editor tab.
     /// - `None`: If no markdown preview is currently displayed.
-    fn active_markdown_preview_state(&self, cx: &App) -> Option<Entity<TextViewState>> {
+    pub(super) fn active_markdown_preview_state(&self, cx: &App) -> Option<Entity<TextViewState>> {
         match self.active_tab(cx)? {
             Tab::MarkdownPreview(preview_tab) => Some(preview_tab.preview.read(cx).view_state()),
             Tab::Editor(_) => self

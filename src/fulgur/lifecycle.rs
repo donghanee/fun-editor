@@ -13,7 +13,6 @@ use crate::fulgur::{
         bars::color_picker_bar::{ColorPickerBar, ColorPickerBarEvent},
         bars::csv_toolbar::CsvToolbar,
         bars::markdown_toolbar::MarkdownToolbar,
-        bars::search_bar::{SearchBar, SearchBarEvent},
         bars::status_bar::{StatusBar, StatusBarEvent},
         bars::titlebar::CustomTitleBar,
         command_palette::{CommandPalette, CommandPaletteEvent},
@@ -80,7 +79,7 @@ impl Fulgur {
             .and_then(|index| {
                 shared
                     .restore_state
-                    .lock()
+                    .borrow()
                     .get(index)
                     .and_then(Option::as_ref)
                     .map(|state| state.window_id)
@@ -96,15 +95,6 @@ impl Fulgur {
         let entity = cx.new(|cx| {
             let weak_fulgur = cx.weak_entity();
             let title_bar = CustomTitleBar::new(&weak_fulgur, window, cx);
-            let search_bar = cx.new(|cx| SearchBar::new(weak_fulgur.clone(), window, cx));
-            let search_bar_subscription = cx.subscribe_in(
-                &search_bar,
-                window,
-                |this: &mut Self, _, event: &SearchBarEvent, window, cx| {
-                    this.on_search_bar_event(*event, window, cx);
-                },
-            );
-
             let status_bar = cx.new(|_| StatusBar::new(weak_fulgur.clone()));
             let status_bar_subscription = cx.subscribe_in(
                 &status_bar,
@@ -154,8 +144,8 @@ impl Fulgur {
                         this.settings = shared.settings.clone();
                     }
                     this.apply_editor_settings_to_tabs(window, cx);
-                    this.search_bar
-                        .update(cx, SearchBar::refresh_match_decorations);
+                    this.apply_watch_files_setting(window, cx);
+                    this.refresh_search_decorations(cx);
                     cx.notify();
                 },
             );
@@ -167,8 +157,6 @@ impl Fulgur {
                 tabs: vec![],
                 active_tab_id: None,
                 next_tab_id: TabId(0),
-                search_bar,
-                _search_bar_subscription: search_bar_subscription,
                 markdown_toolbar,
                 csv_toolbar,
                 color_picker_bar,
@@ -207,8 +195,9 @@ impl Fulgur {
                 latest_remote_open_request_by_tab: HashMap::new(),
                 latest_remote_save_request_by_tab: HashMap::new(),
                 last_failed_remote_open_url: None,
-                inflight_remote_restore: HashSet::new(),
+                inflight_content_loads: HashSet::new(),
                 inflight_saves: HashMap::new(),
+                queued_saves: HashMap::new(),
                 pending_save_tab_closes: HashSet::new(),
                 pending_save_close_action: None,
                 pending_initial_active_tab: None,
@@ -217,7 +206,7 @@ impl Fulgur {
         });
         entity.update(cx, |this, cx| {
             let shared = cx.global::<shared_state::SharedAppState>();
-            if let Some(error_msg) = shared.sync_error.lock().as_ref() {
+            if let Some(error_msg) = shared.sync_error.as_ref() {
                 shared.notify(AppNotification::background(
                     NotificationType::Error,
                     error_msg.clone(),
@@ -246,9 +235,7 @@ impl Fulgur {
                 // The incoming transfer supplies the only tab, so none is created here.
                 WindowInit::AwaitTabTransfer => {}
             }
-            if this.settings.editor_settings.watch_files {
-                this.start_file_watcher(cx);
-            }
+            this.init_file_watcher_from_settings(cx);
         });
         entity
     }

@@ -1,18 +1,21 @@
-//! Mouse text selection, remote mouse clicks and the right-click menu of the
-//! shell grid.
+// Modified for Fun Editor. Original Fulgur license and notices apply.
+//! Mouse text selection, edge auto-scroll, remote mouse clicks and the
+//! right-click menu of the shell grid.
 use super::PADDING;
 use crate::fulgur::i18n::tr;
 use crate::fulgur::ui::tabs::shell_tab::{ShellState, ShellView};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, DispatchPhase, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Size,
-    Styled, WeakEntity, Window, div, px,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, Size, Styled, WeakEntity, Window, div, px,
 };
 use std::ops::Range;
 
 /// Highest alpha of the selection tint, so text under it stays readable.
 const SELECTION_ALPHA: f32 = 0.45;
+/// Most lines one auto-scroll step of a selection drag moves.
+const MAX_DRAG_SCROLL_LINES: f32 = 10.;
 
 /// Grid row and nearest caret boundary under `position`.
 ///
@@ -111,6 +114,70 @@ fn full_cell(
     }
 }
 
+/// Lines one auto-scroll step moves while a selection drag is at `position`.
+///
+/// The zone starts where the rows end, so dragging onto the first or last
+/// row never scrolls. Above the first row scrolls back into history and
+/// below the last row, including a partial row and the padding, scrolls
+/// toward the newest output. Each further row of distance adds a line, up to
+/// [`MAX_DRAG_SCROLL_LINES`].
+///
+/// ### Arguments
+/// - `bounds`: The grid bounds in window coordinates
+/// - `cell`: The size of one cell
+/// - `rows`: Rows on the screen
+/// - `position`: The pointer in window coordinates
+///
+/// ### Returns
+/// - `i32`: Positive lines move back in time, negative lines toward the
+///   bottom and `0` stops scrolling
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the line count is clamped to a few lines first"
+)]
+fn drag_scroll_lines(
+    bounds: Bounds<Pixels>,
+    cell: Size<Pixels>,
+    rows: u16,
+    position: Point<Pixels>,
+) -> i32 {
+    let height = f32::from(cell.height);
+    let y = f32::from(position.y - bounds.origin.y);
+    if height.is_nan() || height <= 0. || y.is_nan() {
+        return 0;
+    }
+    // Rows past the laid-out height are clipped, so the zone starts there.
+    let bottom = (height * f32::from(rows.max(1))).min(f32::from(bounds.size.height));
+    let (distance, direction) = if y < 0. {
+        (-y, 1)
+    } else if y >= bottom {
+        (y - bottom, -1)
+    } else {
+        return 0;
+    };
+    let lines = (distance / height)
+        .floor()
+        .clamp(0., MAX_DRAG_SCROLL_LINES - 1.)
+        + 1.;
+    direction * lines as i32
+}
+
+/// Edge auto-scroll step that may keep running beside a wheel turn.
+///
+/// A wheel turned against the edge direction takes over, so the timer stops
+/// until the pointer moves again.
+///
+/// ### Arguments
+/// - `edge`: The step from [`drag_scroll_lines`] at the wheel's pointer
+/// - `wheel`: The vertical wheel delta; positive moves back in time
+///
+/// ### Returns
+/// - `i32`: `edge`, or `0` when the wheel goes the other way
+fn edge_with_wheel(edge: i32, wheel: f32) -> i32 {
+    let against = (wheel > 0. && edge < 0) || (wheel < 0. && edge > 0);
+    if against { 0 } else { edge }
+}
+
 impl ShellView {
     /// Whole cell under `position`, once the grid has been laid out.
     fn cell_hit(&self, position: Point<Pixels>, cell: Size<Pixels>) -> Option<(u16, u16)> {
@@ -169,9 +236,33 @@ impl ShellView {
         self.grid_bounds
             .is_some_and(|bounds| bounds.dilate(px(PADDING)).contains(&position))
     }
+
+    /// Auto-scroll step of a selection drag at `position`, see
+    /// [`drag_scroll_lines`].
+    fn drag_scroll(&self, position: Point<Pixels>, cell: Size<Pixels>) -> i32 {
+        self.grid_bounds.map_or(0, |bounds| {
+            drag_scroll_lines(bounds, cell, self.size().0, position)
+        })
+    }
+
+    /// Scroll the history under a selection drag, wherever the wheel turns.
+    ///
+    /// The head follows the pointer, and the edge timer keeps scrolling only
+    /// while the pointer stays past an edge and the wheel does not oppose it.
+    fn drag_wheel(&mut self, event: &ScrollEvent, cell: Size<Pixels>, cx: &mut Context<Self>) {
+        let wheel = f32::from(event.delta.pixel_delta(cell.height).y);
+        let lines = self.wheel_lines(event, cell.height);
+        self.scroll_lines(lines, cx);
+        if let Some((row, col)) = self.grid_hit(event.position, cell) {
+            self.extend_selection(row, col, cx);
+        }
+        let edge = self.drag_scroll(event.position, cell);
+        self.set_drag_scroll(edge_with_wheel(edge, wheel), cx);
+    }
 }
 
-/// Fill the right-click menu: Copy, Paste and Select visible text.
+/// Fill the right-click menu: Copy, Paste, Select visible text and Select all
+/// text, which includes the retained history.
 ///
 /// ### Arguments
 /// - `menu`: The empty popup menu
@@ -198,7 +289,7 @@ pub(super) fn build_menu(
             shell.state == ShellState::Running && clipboard_text,
         )
     });
-    let (paste, select) = (view.clone(), view.clone());
+    let (paste, select, select_all) = (view.clone(), view.clone(), view.clone());
     menu.item(
         PopupMenuItem::new(tr("Copy", "복사"))
             .disabled(copied.is_none())
@@ -222,6 +313,11 @@ pub(super) fn build_menu(
                 let _ = select.update(cx, ShellView::select_visible);
             },
         ),
+    )
+    .item(
+        PopupMenuItem::new(tr("Select all text", "전체 내용 선택")).on_click(move |_, _, cx| {
+            let _ = select_all.update(cx, ShellView::select_all);
+        }),
     )
 }
 
@@ -256,7 +352,11 @@ pub(super) fn render_selection(
 ///
 /// Registered while the grid paints. Capture-phase listeners see the pointer
 /// even when another element handles it; the shell's own drag state decides
-/// whether a pointer event belongs to a selection.
+/// whether a pointer event belongs to a selection. Only a local selection
+/// drag that moves past the first or last row auto-scrolls the history.
+/// While it lasts the drag also takes every wheel turn in the window, once,
+/// so neither the shell's own wheel handler nor the control under the
+/// pointer scrolls.
 ///
 /// ### Arguments
 /// - `window`: The window being painted
@@ -276,9 +376,15 @@ pub(super) fn track_drag(window: &mut Window, view: &WeakEntity<ShellView>, cell
                 if event.pressed_button != Some(MouseButton::Left) {
                     // The release happened where no event reached the window.
                     shell.end_selection();
-                } else if let Some((row, col)) = shell.grid_hit(event.position, cell) {
+                    return;
+                }
+                if let Some((row, col)) = shell.grid_hit(event.position, cell) {
                     shell.extend_selection(row, col, cx);
                 }
+                // Holding the pointer past an edge keeps scrolling; moving
+                // back over the rows stops it.
+                let lines = shell.drag_scroll(event.position, cell);
+                shell.set_drag_scroll(lines, cx);
             });
         }
     });
@@ -302,11 +408,25 @@ pub(super) fn track_drag(window: &mut Window, view: &WeakEntity<ShellView>, cell
             });
         }
     });
+    window.on_mouse_event({
+        let view = view.clone();
+        move |event: &ScrollEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let _ = view.update(cx, |shell, cx| {
+                if shell.is_selecting() {
+                    shell.drag_wheel(event, cell, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::grid_point;
+    use super::{drag_scroll_lines, edge_with_wheel, grid_point};
     use gpui_kit::{Bounds, point, px, size};
 
     fn grid() -> Bounds<gpui_kit::Pixels> {
@@ -337,6 +457,92 @@ mod tests {
         assert_eq!(at(140., 500.), (3, 8), "below selects to the last row end");
         assert_eq!(at(20., 65.), (1, 0), "left clamps to the first column");
         assert_eq!(at(900., 65.), (1, 8), "right clamps to the row end");
+    }
+
+    fn scroll_at(y: f32) -> i32 {
+        // 4 rows of 10px from y = 50 to 90.
+        drag_scroll_lines(grid(), size(px(10.), px(10.)), 4, point(px(140.), px(y)))
+    }
+
+    #[test]
+    fn drag_scroll_stays_off_over_the_rows() {
+        assert_eq!(scroll_at(50.), 0, "the top of the first row");
+        assert_eq!(scroll_at(55.), 0);
+        assert_eq!(scroll_at(89.9), 0, "the bottom of the last row");
+        assert_eq!(
+            drag_scroll_lines(grid(), size(px(10.), px(10.)), 4, point(px(-500.), px(70.))),
+            0,
+            "only the vertical position counts"
+        );
+    }
+
+    #[test]
+    fn drag_scroll_speeds_up_past_the_edges() {
+        assert_eq!(scroll_at(49.9), 1, "just above moves back into history");
+        assert_eq!(scroll_at(44.), 1, "the top padding");
+        assert_eq!(scroll_at(40.), 2);
+        assert_eq!(scroll_at(25.), 3);
+        assert_eq!(scroll_at(90.), -1, "just below moves toward the bottom");
+        assert_eq!(scroll_at(96.), -1, "the bottom padding");
+        assert_eq!(scroll_at(100.), -2);
+        assert_eq!(scroll_at(115.), -3);
+    }
+
+    #[test]
+    fn drag_scroll_is_capped() {
+        assert_eq!(scroll_at(-1e6), 10);
+        assert_eq!(scroll_at(1e6), -10);
+        assert_eq!(scroll_at(f32::INFINITY), -10);
+        assert_eq!(scroll_at(f32::NEG_INFINITY), 10);
+    }
+
+    #[test]
+    fn drag_scroll_starts_below_the_laid_out_rows() {
+        let cell = size(px(10.), px(10.));
+        // A partial row under the last whole row belongs to the zone.
+        let tall = Bounds::new(point(px(100.), px(50.)), size(px(80.), px(45.)));
+        assert_eq!(
+            drag_scroll_lines(tall, cell, 4, point(px(140.), px(89.))),
+            0
+        );
+        assert_eq!(
+            drag_scroll_lines(tall, cell, 4, point(px(140.), px(92.))),
+            -1
+        );
+        // Rows clipped by a short grid do not delay the zone.
+        let short = Bounds::new(point(px(100.), px(50.)), size(px(80.), px(25.)));
+        assert_eq!(
+            drag_scroll_lines(short, cell, 4, point(px(140.), px(76.))),
+            -1
+        );
+    }
+
+    #[test]
+    fn drag_scroll_ignores_degenerate_input() {
+        let bounds = grid();
+        let at = point(px(140.), px(10.));
+        assert_eq!(drag_scroll_lines(bounds, size(px(0.), px(0.)), 4, at), 0);
+        assert_eq!(
+            drag_scroll_lines(bounds, size(px(10.), px(f32::NAN)), 4, at),
+            0
+        );
+        assert_eq!(scroll_at(f32::NAN), 0);
+        assert_eq!(
+            drag_scroll_lines(bounds, size(px(10.), px(10.)), 0, point(px(140.), px(55.))),
+            0,
+            "an empty screen still has one row"
+        );
+    }
+
+    #[test]
+    fn wheel_keeps_only_a_compatible_edge_scroll() {
+        assert_eq!(edge_with_wheel(3, 12.), 3, "both move back in time");
+        assert_eq!(edge_with_wheel(-2, -12.), -2, "both move toward the bottom");
+        assert_eq!(edge_with_wheel(3, -12.), 0, "a wheel down stops the climb");
+        assert_eq!(edge_with_wheel(-2, 12.), 0, "a wheel up stops the descent");
+        assert_eq!(edge_with_wheel(4, 0.), 4, "a sideways turn changes nothing");
+        assert_eq!(edge_with_wheel(0, 12.), 0, "over the rows nothing scrolls");
+        assert_eq!(edge_with_wheel(-1, f32::NAN), -1);
     }
 
     #[test]

@@ -2,11 +2,13 @@
 //! Tests for the `SQLite` session-state store.
 
 use super::StateDb;
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::state::persistence::{
-    RemoteHistory, SerializedRemoteSpec, SerializedWindowBounds, TabContent, TabState, WindowState,
-    WindowsState,
+    DeviceKeyPins, RemoteHistory, SerializedRemoteSpec, SerializedWindowBounds, TabContent,
+    TabState, WindowState, WindowsState,
 };
 use crate::fulgur::sync::share::ShareOrigin;
+use crate::fulgur::utils::portable::PortableLayout;
 use time::macros::datetime;
 
 /// Build a tab state with a given identity and title.
@@ -25,6 +27,7 @@ fn tab(tab_id: u64, title: &str, content: Option<&str>) -> TabState {
         share: None,
         encoding: None,
         lossy_decode: false,
+        line_ending: None,
     }
 }
 
@@ -157,6 +160,27 @@ fn tab_encoding_and_lossy_flag_roundtrip_without_rewriting_content() {
     let restored = &loaded.windows[0].tabs[0];
     assert_eq!(restored.encoding.as_deref(), Some("windows-1252"));
     assert!(restored.lossy_decode);
+}
+
+#[test]
+fn tab_line_ending_roundtrips_without_rewriting_content() {
+    let mut db = memory_db();
+    db.apply(&state_with(1, vec![tab(0, "build.bat", Some("echo\n"))]))
+        .expect("initial apply");
+
+    let mut converted = tab(0, "build.bat", Some("echo\n"));
+    converted.line_ending = Some(LineEnding::Crlf);
+    let stats = db
+        .apply(&state_with(1, vec![converted]))
+        .expect("apply line-ending change");
+    assert_eq!(stats.tabs_content_written, 0);
+    assert_eq!(stats.tabs_metadata_updated, 1);
+
+    let loaded = db.load().expect("load snapshot");
+    assert_eq!(
+        loaded.windows[0].tabs[0].line_ending,
+        Some(LineEnding::Crlf)
+    );
 }
 
 #[test]
@@ -775,4 +799,111 @@ fn cursor_and_read_only_survive_database_reopen() {
     let tab = &restored.windows[0].tabs[0];
     assert_eq!((tab.cursor.line, tab.cursor.character), (1, 3));
     assert!(tab.read_only);
+}
+
+/// Build device key pins from `(profile_id, device_id, public_key)` triples.
+fn device_key_pins(entries: &[(&str, &str, &str)]) -> DeviceKeyPins {
+    DeviceKeyPins::from_entries(
+        entries.iter().map(|(profile, device, key)| {
+            (profile.to_string(), device.to_string(), key.to_string())
+        }),
+    )
+}
+
+#[test]
+fn device_key_pins_roundtrip_and_reapplying_them_writes_nothing() {
+    let mut db = memory_db();
+    let pins = device_key_pins(&[("home", "d1", "age1a"), ("work", "d1", "age1b")]);
+    assert_eq!(db.apply_device_key_pins(&pins).expect("apply pins"), 2);
+    assert_eq!(db.load_device_key_pins().expect("load pins"), pins);
+    assert_eq!(db.apply_device_key_pins(&pins).expect("reapply pins"), 0);
+}
+
+#[test]
+fn trusting_a_new_key_rewrites_only_that_device() {
+    let mut db = memory_db();
+    db.apply_device_key_pins(&device_key_pins(&[
+        ("home", "d1", "age1a"),
+        ("home", "d2", "age1b"),
+    ]))
+    .expect("apply pins");
+    let retrusted = device_key_pins(&[("home", "d1", "age1new"), ("home", "d2", "age1b")]);
+    assert_eq!(
+        db.apply_device_key_pins(&retrusted).expect("apply new key"),
+        1
+    );
+    assert_eq!(db.load_device_key_pins().expect("load pins"), retrusted);
+}
+
+#[test]
+fn forgetting_a_profile_deletes_its_pins() {
+    let mut db = memory_db();
+    db.apply_device_key_pins(&device_key_pins(&[
+        ("home", "d1", "age1a"),
+        ("work", "d1", "age1b"),
+    ]))
+    .expect("apply pins");
+    let remaining = device_key_pins(&[("work", "d1", "age1b")]);
+    assert_eq!(
+        db.apply_device_key_pins(&remaining)
+            .expect("apply forgotten profile"),
+        1
+    );
+    assert_eq!(db.load_device_key_pins().expect("load pins"), remaining);
+}
+
+#[test]
+fn window_snapshots_and_remote_history_leave_the_device_key_pins_alone() {
+    let mut db = memory_db();
+    let pins = device_key_pins(&[("home", "d1", "age1a")]);
+    db.apply_device_key_pins(&pins).expect("apply pins");
+    db.apply(&WindowsState { windows: vec![] })
+        .expect("apply empty snapshot");
+    db.apply_remote_history(&RemoteHistory::default())
+        .expect("apply empty history");
+    assert_eq!(db.load_device_key_pins().expect("load pins"), pins);
+}
+
+#[test]
+fn portable_tab_paths_are_stored_relative_and_follow_a_moved_drive() {
+    let base = std::env::temp_dir();
+    let mut db = memory_db();
+    db.set_path_layout(PortableLayout::new(
+        base.join("STICK").join("Fulgur"),
+        base.join("STICK"),
+    ));
+    let mut on_stick = tab(0, "notes.md", None);
+    on_stick.file_path = Some(base.join("STICK").join("Docs").join("notes.md"));
+    let mut elsewhere = tab(1, "hosts", None);
+    elsewhere.file_path = Some(base.join("HOME").join("hosts"));
+    let state = state_with(1, vec![on_stick, elsewhere]);
+
+    db.apply(&state).expect("apply snapshot");
+    let stored: Vec<u8> = db
+        .conn
+        .query_row("SELECT file_path FROM tabs WHERE id = 0", [], |row| {
+            row.get(0)
+        })
+        .expect("read stored path");
+    let reapplied = db.apply(&state).expect("reapply snapshot");
+    db.set_path_layout(PortableLayout::new(
+        base.join("MOVED").join("Fulgur"),
+        base.join("MOVED"),
+    ));
+    let loaded = db.load().expect("load snapshot");
+
+    assert_eq!(
+        super::paths::path_from_bytes(&stored),
+        std::path::Path::new("..").join("Docs").join("notes.md")
+    );
+    assert!(
+        reapplied.is_empty(),
+        "relative paths must not rewrite rows on every snapshot: {reapplied:?}"
+    );
+    let tabs = &loaded.windows[0].tabs;
+    assert_eq!(
+        tabs[0].file_path,
+        Some(base.join("MOVED").join("Docs").join("notes.md"))
+    );
+    assert_eq!(tabs[1].file_path, Some(base.join("HOME").join("hosts")));
 }

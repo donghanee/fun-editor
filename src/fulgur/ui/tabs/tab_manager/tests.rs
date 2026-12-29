@@ -1,9 +1,11 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::{
     Fulgur,
     languages::supported_languages::{SupportedLanguage, language_registry_name},
     shared_state::SharedAppState,
     state::{StateDb, StateWriter},
+    sync::ssh::sftp::RemoteBaseline,
     tab::{Tab, TabId},
     ui::tabs::{
         editor_tab::{TabLocation, TabTransferData},
@@ -168,10 +170,13 @@ fn shell_tab_close_can_be_cancelled_and_bulk_close_disconnects_only_after_confir
             this.tabs.push(Tab::Shell(tab).into_entity(cx));
             this.activate_tab(shell, window, cx);
             assert!(
-                this.build_window_state_without_bounds(cx)
-                    .tabs
-                    .iter()
-                    .all(|t| t.tab_id != shell.0)
+                this.build_window_state_without_bounds(
+                    cx,
+                    crate::fulgur::state::SnapshotKind::Background
+                )
+                .tabs
+                .iter()
+                .all(|t| t.tab_id != shell.0)
             );
             this.close_active_tab(window, cx);
             (file, shell)
@@ -310,7 +315,7 @@ fn queue_deferred_conflict(
     fulgur
         .file_watch_state
         .pending_conflicts
-        .insert(path.to_path_buf(), 0);
+        .insert(path.to_path_buf());
 }
 
 /// Turn an editor tab into a log view tailing a file on disk
@@ -354,7 +359,7 @@ fn test_closing_the_active_tab_shows_the_neighbours_deferred_conflict(cx: &mut T
     visual_cx.update(|_window, cx| {
         let watch_state = &fulgur.read(cx).file_watch_state;
         assert!(
-            !watch_state.pending_conflicts.contains_key(&path),
+            !watch_state.pending_conflicts.contains(&path),
             "the neighbour taking over must consume its deferred conflict"
         );
         assert!(watch_state.open_conflict_dialogs.contains(&path));
@@ -384,7 +389,7 @@ fn test_close_fallback_skips_entry_effects_once_another_tab_took_over(cx: &mut T
                 .read(cx)
                 .file_watch_state
                 .pending_conflicts
-                .contains_key(&path),
+                .contains(&path),
             "a tab only briefly active during a close must keep its conflict for later"
         );
     });
@@ -713,6 +718,96 @@ fn test_close_tabs_to_right_stops_at_modified_tab(cx: &mut TestAppContext) {
     });
 }
 
+// ========== bulk close keeping a Markdown preview tests ==========
+
+/// Turn an editor tab into Markdown and open its dedicated preview tab
+///
+/// ### Arguments
+/// - `fulgur`: The window state owning the editor tab
+/// - `source_id`: The id of the editor tab to preview
+/// - `window`: The window context
+/// - `cx`: The application context
+///
+/// ### Returns
+/// - `TabId`: The id of the new preview tab, inserted right after its source
+fn open_preview_for(
+    fulgur: &mut Fulgur,
+    source_id: TabId,
+    window: &mut Window,
+    cx: &mut Context<Fulgur>,
+) -> TabId {
+    let source_index = fulgur
+        .tab_index_of(source_id, cx)
+        .expect("expected the source tab to be open");
+    fulgur.set_active_tab(source_index, window, cx);
+    fulgur.update_active_editor_tab(cx, |editor, _| {
+        editor.language = SupportedLanguage::Markdown;
+    });
+    fulgur.open_markdown_preview_tab(window, cx);
+    let preview_id = fulgur
+        .active_tab_id
+        .expect("expected the preview to be active");
+    assert_ne!(preview_id, source_id, "expected a preview tab to open");
+    preview_id
+}
+
+#[gpui_kit::test]
+fn test_close_other_tabs_keeping_a_preview_spares_its_source(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            let ids = open_extra_tabs(this, 2, window, cx);
+            let preview_id = open_preview_for(this, ids[1], window, cx);
+
+            this.close_other_tabs(preview_id, window, cx);
+
+            assert_eq!(tab_ids(this, cx), vec![ids[1], preview_id]);
+            assert_eq!(this.active_tab_id, Some(preview_id));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn test_close_tabs_to_left_of_a_preview_spares_its_source(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            let ids = open_extra_tabs(this, 2, window, cx);
+            let preview_id = open_preview_for(this, ids[1], window, cx);
+            let preview_index = this
+                .tab_index_of(preview_id, cx)
+                .expect("expected the preview to be open");
+
+            this.close_tabs_to_left(preview_index, window, cx);
+
+            assert_eq!(tab_ids(this, cx), vec![ids[1], preview_id, ids[2]]);
+            assert_eq!(this.active_tab_id, Some(preview_id));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn test_close_tabs_to_right_of_a_preview_spares_its_source(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            let ids = open_extra_tabs(this, 2, window, cx);
+            let preview_id = open_preview_for(this, ids[1], window, cx);
+            // Drag the preview in front of its source.
+            this.tabs.swap(1, 2);
+            assert_eq!(tab_ids(this, cx), vec![ids[0], preview_id, ids[1], ids[2]]);
+
+            this.close_tabs_to_right(1, window, cx);
+
+            assert_eq!(tab_ids(this, cx), vec![ids[0], preview_id, ids[1]]);
+            assert_eq!(this.active_tab_id, Some(preview_id));
+        });
+    });
+}
+
 // ========== close_all_tabs tests ==========
 
 #[gpui_kit::test]
@@ -885,6 +980,69 @@ fn test_open_markdown_preview_tab_toggle_removes_preview_tab(cx: &mut TestAppCon
                     .iter()
                     .any(|t| t.read(cx).as_markdown_preview().is_some())
             );
+        });
+    });
+}
+
+/// Read the title of the first Markdown preview tab of a window
+///
+/// ### Arguments
+/// - `fulgur`: The window state holding the preview
+/// - `cx`: The application context
+///
+/// ### Returns
+/// - `String`: The preview tab's title
+fn preview_tab_title(fulgur: &Fulgur, cx: &App) -> String {
+    fulgur
+        .tabs
+        .iter()
+        .find(|tab| tab.read(cx).as_markdown_preview().is_some())
+        .expect("expected a preview tab")
+        .read(cx)
+        .title(cx)
+        .to_string()
+}
+
+#[gpui_kit::test]
+fn test_preview_tab_title_follows_a_renamed_source(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.update_active_editor_tab(cx, |editor, _| {
+                editor.language = SupportedLanguage::Markdown;
+            });
+            let source_id = this.active_tab_id.expect("expected an active tab");
+            let source_title = this.active_tab(cx).expect("active tab").title(cx);
+            this.open_markdown_preview_tab(window, cx);
+            assert_eq!(
+                preview_tab_title(this, cx),
+                format!("Preview - {source_title}")
+            );
+
+            assert!(this.rename_tab(source_id, "notes.md", window, cx));
+
+            assert_eq!(preview_tab_title(this, cx), "Preview - notes.md");
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn test_preview_tab_title_follows_a_retargeted_source(cx: &mut TestAppContext) {
+    let (fulgur, mut visual_cx) = setup_fulgur(cx);
+    let dir = std::env::temp_dir().join("fulgur_preview_title_docs");
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.update_active_editor_tab(cx, |editor, _| {
+                editor.language = SupportedLanguage::Markdown;
+            });
+            let source_id = this.active_tab_id.expect("expected an active tab");
+            this.open_markdown_preview_tab(window, cx);
+
+            this.update_editor_tab(source_id, cx, |editor, cx| {
+                editor.retarget_local(dir.join("moved.md"), cx);
+            });
+
+            assert_eq!(preview_tab_title(this, cx), "Preview - moved.md");
         });
     });
 }
@@ -1647,21 +1805,25 @@ fn make_transfer_data() -> TabTransferData {
         original_content_len: "let x = 42;".len(),
         saved_baseline_known: true,
         restore_cursor: None,
-        remote_version: None,
         encoding: "UTF-8".to_string(),
+        line_ending: LineEnding::Lf,
+        saved_line_ending: LineEnding::Lf,
         lossy_decode: false,
         language: SupportedLanguage::Rust,
         show_markdown_toolbar: false,
         show_markdown_preview: false,
         file_size_bytes: None,
         file_last_modified: None,
+        file_missing: false,
+        remote_baseline: RemoteBaseline::default(),
         cursor_position: Position::default(),
         csv_view_mode: crate::fulgur::ui::tabs::editor_tab::CsvViewMode::Text,
         csv_delimiter: b',',
         color_tag: None,
         log_view: false,
         read_only: false,
-        awaiting_remote_content: false,
+        awaiting_content: false,
+        search: None,
     }
 }
 
@@ -1868,7 +2030,10 @@ fn test_handle_pending_tab_removal_closes_window_when_last_tab(cx: &mut TestAppC
     let state_db = StateDb::open_in_memory().expect("failed to open in-memory state database");
     cx.update(|cx| {
         cx.update_global::<SharedAppState, _>(|shared, _| {
-            shared.state_writer = Arc::new(StateWriter::new(Some(state_db)));
+            shared.state_writer = Arc::new(StateWriter::new(
+                Some(state_db),
+                shared.notification_tx.clone(),
+            ));
         });
         cx.update_global::<WindowManager, _>(|manager, _| {
             manager.register(window_id, fulgur.downgrade());
@@ -2145,7 +2310,7 @@ fn shell_tab_keyboard_round_trip_over_disposable_ssh(cx: &mut TestAppContext) {
         use gpui_kit::Focusable;
         assert!(shell.read(cx).focus_handle(cx).is_focused(window));
     });
-    view.simulate_input("printf '%s%s\\n' shell 통과");
+    view.simulate_input("seq 1 160; printf '%s%s\\n' shell 통과");
     view.simulate_keystrokes("enter");
     let timeout = Instant::now() + Duration::from_secs(8);
     loop {
@@ -2164,4 +2329,16 @@ fn shell_tab_keyboard_round_trip_over_disposable_ssh(cx: &mut TestAppContext) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Verify that a real SSH PTY's earlier rows reach the local clipboard.
+    view.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a cmd-c"
+    } else {
+        "ctrl-shift-a ctrl-shift-c"
+    });
+    let copied = view.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    let numbered = (1..=160)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(copied.unwrap().contains(&format!("{numbered}\nshell통과")));
 }

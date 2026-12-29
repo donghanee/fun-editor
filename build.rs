@@ -9,8 +9,14 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/file_icon.ico");
     println!("cargo:rerun-if-changed=resources/windows/app.rc");
     if let Err(error) = embed_resource::compile("resources/windows/app.rc", embed_resource::NONE)
-        .manifest_optional()
+        .manifest_required()
     {
         panic!("failed to embed the Windows icon resource: {error}");
+    }
+
+    // The vendored OpenSSL that libssh2 links on Windows ships no PDB, so MSVC emits one
+    // harmless LNK4099 ("PDB was not found") per object. Silence that warning only.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/IGNORE:4099");
     }
 }

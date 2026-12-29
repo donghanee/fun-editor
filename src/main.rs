@@ -1,13 +1,18 @@
-// Modified for Funiz Editor. Original Fulgur license and notices apply.
+// Modified for Fun Editor. Original Fulgur license and notices apply.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod startup;
 
 use fulgur::fulgur;
 use fulgur::shared_state::ExternalOpenFile;
+use gpui_kit::BorrowAppContext;
 use gpui_kit::component::notification::NotificationType;
-use gpui_kit::{AppContext, AssetSource, BorrowAppContext, SharedString};
 use parking_lot::Mutex;
-use rust_embed::RustEmbed;
-use std::{borrow::Cow, path::PathBuf, sync::Arc};
+use startup::{
+    Assets, create_window, hand_over_to_running_instance, is_launcher_flag, is_read_only_requested,
+    launch_forward, report_window_creation_failure, url_to_path,
+};
+use std::{ffi::OsString, path::PathBuf, sync::Arc};
 #[cfg(not(target_env = "msvc"))]
 use tikv_jemallocator::Jemalloc;
 
@@ -15,142 +20,26 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-#[derive(RustEmbed)]
-#[folder = "./assets"]
-#[include = "icons/**/*.svg"]
-#[include = "icon_square.png"]
-#[include = "icon.png"]
-#[include = "icon.icns"]
-#[include = "icon.ico"]
-pub struct Assets;
-
-impl AssetSource for Assets {
-    /// Load an asset from the assets folder
-    ///
-    /// ### Arguments
-    /// - `path`: The path to the asset
-    ///
-    /// ### Returns
-    /// - `Result<Option<Cow<'static, [u8]>>>`: The asset data if found, otherwise None
-    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        if path.is_empty() {
-            return Ok(None);
-        }
-        if let Some(data) = Self::get(path) {
-            return Ok(Some(data.data));
-        }
-        let path_without_prefix = path.strip_prefix("assets/").unwrap_or(path);
-        if path_without_prefix != path
-            && let Some(data) = Self::get(path_without_prefix)
-        {
-            return Ok(Some(data.data));
-        }
-        Ok(None)
-    }
-
-    /// List all assets in the assets folder
-    ///
-    /// ### Arguments
-    /// - `path`: The path to the assets
-    ///
-    /// ### Returns
-    /// - `Result<Vec<SharedString>>`: The list of assets
-    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(Self::iter()
-            .filter_map(|p| p.starts_with(path).then(|| p.into()))
-            .collect())
-    }
-}
-
-/// Return whether the string begins with an explicit URL scheme (e.g. `http:`).
-///
-/// ### Arguments
-/// - `input`: The candidate string.
-///
-/// ### Returns
-/// - `true`: The string starts with a URL scheme of two or more characters.
-/// - `false`: The string is a bare path, a Windows drive path, or otherwise schemeless.
-fn has_url_scheme(input: &str) -> bool {
-    let Some(colon) = input.find(':') else {
-        return false;
-    };
-    let scheme = &input[..colon];
-    scheme.len() >= 2
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// Resolve an open request (a `file://` URL or a bare path) to a `PathBuf`.
-///
-/// ### Arguments
-/// - `input`: The URL or path to resolve (e.g., `file:///Users/user/file.txt`
-///   or `/Users/user/file.txt`).
-///
-/// ### Returns
-/// - `Some(PathBuf)`: An absolute path to an existing file.
-/// - `None`: The scheme was not `file`, decoding failed, or the target is not an absolute existing file.
-fn url_to_path(input: &str) -> Option<PathBuf> {
-    let path = if let Some(encoded) = input.strip_prefix("file://") {
-        match urlencoding::decode(encoded) {
-            Ok(decoded) => PathBuf::from(decoded.into_owned()),
-            Err(e) => {
-                log::error!("Failed to decode file URL: {e}");
-                return None;
-            }
-        }
-    } else if has_url_scheme(input) {
-        log::warn!("Rejecting non-file URL scheme in open request");
-        return None;
-    } else {
-        PathBuf::from(input)
-    };
-    if path.is_absolute() && (path.is_file() || path.is_dir()) {
-        Some(path)
-    } else {
-        log::warn!("Open request did not resolve to an absolute existing file");
-        None
-    }
-}
-
-/// Command-line flag opening every file of the session in read-only mode.
-const READ_ONLY_FLAG: &str = "--read-only";
-
-/// Whether a command-line argument is a Fulgur flag rather than a file path.
-///
-/// ### Arguments
-/// - `arg`: The command-line argument to classify
-///
-/// ### Returns
-/// - `true`: The argument is a flag and must not be opened as a file
-/// - `false`: The argument should be treated as a file path
-fn is_launcher_flag(arg: &str) -> bool {
-    matches!(arg, "--new-tab" | "--new-window" | READ_ONLY_FLAG)
-}
-
-/// Whether the command line asks for a read-only session.
-///
-/// ### Arguments
-/// - `args`: The full command line, including the program name at index 0
-///
-/// ### Returns
-/// - `true`: The read-only flag is present after the program name
-/// - `false`: The read-only flag is absent
-fn is_read_only_requested(args: &[String]) -> bool {
-    args.iter().skip(1).any(|arg| arg == READ_ONLY_FLAG)
-}
-
 fn main() {
+    // A portable build keeps every file next to the executable. It must switch before
+    // anything resolves the configuration directory (logger, settings, single instance,
+    // AUMID), and it never falls back to the user profile when that folder is unusable.
+    #[cfg(feature = "portable")]
+    if let Err(e) = fulgur::utils::portable::enable() {
+        fulgur::utils::startup_error::report_fatal_startup_error(&e.to_string());
+        std::process::exit(1);
+    }
+
     // On Windows, set the Application User Model ID before any window is created
     // so that the taskbar button and the jump list share the same AUMID.
     #[cfg(target_os = "windows")]
     fulgur::utils::jump_list::set_app_user_model_id();
 
     // Collect CLI args once so we can strip the dev-only `-d <path>` flag
-    // before the rest of main() interprets them as file paths.
+    // before the rest of main() interprets them as file paths. `args_os` keeps
+    // file names that are not valid Unicode, which `args` would panic on.
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-    let mut args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<OsString> = std::env::args_os().collect();
 
     // Dev-only `-d <path>` flag for development only
     #[cfg(debug_assertions)]
@@ -162,26 +51,10 @@ fn main() {
         fulgur::utils::paths::set_config_dir_override(dev_dir);
     }
 
-    // Check for jump-list command flags before collecting file paths.
-    #[cfg(target_os = "windows")]
-    {
-        let ipc_cmd = if args.iter().any(|a| a == "--new-tab") {
-            Some("new-tab")
-        } else if args.iter().any(|a| a == "--new-window") {
-            Some("new-window")
-        } else {
-            None
-        };
-        if let Some(cmd) = ipc_cmd
-            && fulgur::utils::single_instance::try_send_command_to_existing_instance(cmd)
-        {
-            return;
-        }
-    }
-
     let read_only = is_read_only_requested(&args);
     #[cfg(target_os = "windows")]
-    let recent_command = fulgur::utils::ipc_protocol::recent_file_launch_command(&args);
+    let recent_command =
+        fulgur::utils::ipc_protocol::recent_file_launch_command(&args).map(str::to_owned);
     let cli_file_paths: Vec<PathBuf> = args
         .iter()
         .skip(1)
@@ -194,7 +67,7 @@ fn main() {
                 return None;
             }
             let path = PathBuf::from(arg);
-            if path.is_file() || path.is_dir() {
+            if path.is_dir() || path.is_file() {
                 Some(path)
             } else {
                 if !arg.is_empty() {
@@ -205,50 +78,16 @@ fn main() {
         })
         .collect();
 
-    let pending_files: Arc<Mutex<Vec<ExternalOpenFile>>> = Arc::new(Mutex::new(Vec::new()));
-    let (open_request_tx, mut open_request_rx) = futures::channel::mpsc::unbounded::<()>();
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    let pending_commands = Arc::new(Mutex::new(Vec::new()));
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-    let ipc_listener = {
-        use fulgur::utils::single_instance as ipc;
-        let forward = || {
-            if cli_file_paths.is_empty() {
-                #[cfg(target_os = "windows")]
-                return recent_command.is_some_and(ipc::try_send_command_to_existing_instance);
-                #[cfg(unix)]
-                return ipc::try_send_command_to_existing_instance("focus");
-            }
-            ipc::try_forward_to_existing_instance(&cli_file_paths, read_only)
-        };
-        if forward() {
-            return;
-        }
-        let worker = ipc::start_ipc_listener(
-            pending_files.clone(),
-            pending_commands.clone(),
-            open_request_tx.clone(),
-        );
-        // Another startup may have acquired the listener while both were probing.
-        if worker.is_none() && forward() {
-            return;
-        }
-        worker
-    };
-    #[cfg(target_os = "windows")]
-    if let Some(cmd) = recent_command {
-        pending_commands.lock().push(cmd.to_owned());
+    // A launch while Fulgur already runs is handed to that instance, which opens the files
+    // or runs the command in its last focused window, instead of starting a second process
+    // that would restore the same session.
+    let forward = launch_forward(std::env::consts::OS, &args, !cli_file_paths.is_empty());
+    if hand_over_to_running_instance(forward, &cli_file_paths, read_only) {
+        return;
     }
-    pending_files.lock().extend(
-        cli_file_paths
-            .into_iter()
-            .map(|path| ExternalOpenFile { path, read_only }),
-    );
-    if let Err(e) = fulgur::utils::logger::init() {
-        eprintln!("Failed to initialize logger: {e}");
-    }
-    if let Ok(config_dir) = fulgur::utils::paths::config_dir() {
-        fulgur::utils::atomic_write::cleanup_orphan_temp_files(&config_dir);
+    match fulgur::utils::logger::init() {
+        Ok(()) => fulgur::utils::logger::install_panic_hook(),
+        Err(e) => eprintln!("Failed to initialize logger: {e}"),
     }
     let fulgur::settings::StartupSettings {
         mut settings,
@@ -261,10 +100,27 @@ fn main() {
     log::info!("=== Fun Editor v{current_version} Starting ===");
     log::info!("Platform: {}", std::env::consts::OS);
     log::info!("Architecture: {}", std::env::consts::ARCH);
+    // Only the instance that keeps running cleans up, so a forwarding launch never touches
+    // the temporary files of the running instance's writes.
+    if let Ok(config_dir) = fulgur::utils::paths::config_dir() {
+        fulgur::utils::atomic_write::cleanup_orphan_temp_files(&config_dir);
+    }
+
+    // Closing the last window quits on every platform: macOS would otherwise keep a
+    // windowless app running, with nothing left to open a new window from.
     let app = gpui_kit::application()
         .with_assets(Assets)
         .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
+    // Files to open from outside the app (open events, command-line arguments, other
+    // instances) are queued here and the wake channel asks the app to deliver them.
+    let pending_files: Arc<Mutex<Vec<ExternalOpenFile>>> = Arc::new(Mutex::new(
+        cli_file_paths
+            .into_iter()
+            .map(|path| ExternalOpenFile { path, read_only })
+            .collect(),
+    ));
     let pending_files_clone = pending_files.clone();
+    let (open_request_tx, mut open_request_rx) = futures::channel::mpsc::unbounded::<()>();
     let open_url_wake = open_request_tx.clone();
     app.on_open_urls(move |urls: Vec<String>| {
         log::debug!("Received {} file URL(s) from macOS open event", urls.len());
@@ -295,7 +151,7 @@ fn main() {
     app.run(move |cx| {
         // Must be set before any window opens or any system notification is posted: Windows keys
         // the notification center off the AppUserModelID, and drops notifications without it.
-        cx.set_app_identity("com.funiz.editor", "Fun Editor");
+        cx.set_app_identity(fulgur::utils::portable::app_user_model_id(), "Fun Editor");
 
         // This must be called before using any GPUI Kit features.
         // It also claims the app-wide system-notification response handler, so Fulgur must not
@@ -346,10 +202,9 @@ fn main() {
             state_db,
         );
         shared_state.read_only_session = read_only;
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        {
-            shared_state.pending_ipc_commands = pending_commands;
-            shared_state.ipc_listener = ipc_listener;
+        #[cfg(target_os = "windows")]
+        if let Some(command) = recent_command {
+            shared_state.pending_ipc_commands.lock().push(command);
         }
         cx.set_global(shared_state);
         if let Some(problem) = settings_load_problem {
@@ -359,6 +214,18 @@ fn main() {
         }
         cx.set_global(fulgur::window_manager::WindowManager::new());
         fulgur::window_manager::WindowManager::register_window_closed_cleanup(cx);
+        // Start the single-instance IPC listener now that SharedAppState is registered.
+        // We grab the two arcs from the global so there's a single source of truth,
+        // and store the Drop-owned worker back on it so the listener has an owner.
+        #[cfg(any(windows, unix))]
+        cx.update_global::<fulgur::shared_state::SharedAppState, _>(|shared, _| {
+            let pf = shared.pending_files_from_macos.clone();
+            let pic = shared.pending_ipc_commands.clone();
+            shared.ipc_listener =
+                fulgur::utils::single_instance::start_ipc_listener(pf, pic, open_request_tx);
+        });
+        #[cfg(not(any(windows, unix)))]
+        drop(open_request_tx);
         // Each wake delivers the queued requests to the last focused window, outside of
         // any render pass. Requests arriving before a window exists stay queued until
         // `create_window` delivers them.
@@ -373,10 +240,11 @@ fn main() {
         fulgur::window_manager::system_menus::init(cx);
         fulgur::Fulgur::register_app_menus_observer(cx);
         fulgur::shared_state::spawn_notification_consumer(cx);
+        fulgur::Fulgur::spawn_startup_update_check(cx);
         if restore_bounds.is_empty() {
             log::info!("No saved state, creating initial window");
             cx.spawn(async move |cx| {
-                if let Err(e) = create_window(cx, 0, None) {
+                if let Err(e) = create_window(cx, 0, None).await {
                     report_window_creation_failure(0, false, &e, cx);
                 }
             })
@@ -386,7 +254,7 @@ fn main() {
             for (index, window_bounds) in restore_bounds.into_iter().enumerate() {
                 let saved_bounds = Some(window_bounds);
                 cx.spawn(async move |cx| {
-                    if let Err(e) = create_window(cx, index, saved_bounds.as_ref()) {
+                    if let Err(e) = create_window(cx, index, saved_bounds.as_ref()).await {
                         report_window_creation_failure(index, true, &e, cx);
                     }
                 })
@@ -398,114 +266,9 @@ fn main() {
     fulgur::utils::sandbox::release_all();
 }
 
-/// Report a window that could not be opened, to the log and to the user
-///
-/// ### Arguments
-/// - `window_index`: The index of the window that failed to open.
-/// - `restoring`: Whether the window was being restored from the saved session.
-/// - `error`: The failure returned by `create_window`.
-/// - `cx`: The application context, used to queue the user notification.
-fn report_window_creation_failure(
-    window_index: usize,
-    restoring: bool,
-    error: &anyhow::Error,
-    cx: &mut gpui_kit::AsyncApp,
-) {
-    let message = if restoring {
-        log::error!("Failed to restore window {window_index}: {error}");
-        format!(
-            "Window {} could not be restored, its tabs are lost: {error}",
-            window_index + 1
-        )
-    } else {
-        log::error!("Failed to create the initial window: {error}");
-        format!("The window could not be opened: {error}")
-    };
-    cx.update(|cx| {
-        cx.global::<fulgur::shared_state::SharedAppState>().notify(
-            fulgur::shared_state::AppNotification::background(NotificationType::Error, message),
-        );
-    });
-}
-
-/// Create a new window, then deliver the files queued from outside the app
-///
-/// ### Arguments
-/// - `cx`: The application context
-/// - `window_index`: The index of the window to create, and of the saved state it restores
-/// - `saved_bounds`: Previously loaded window bounds for this window, if any
-///
-/// ### Errors
-/// - Returns an `anyhow::Error` if the window cannot be opened or activated.
-///
-/// ### Returns
-/// - `Ok(())`: The window is open and the queued files were handed to a window
-/// - `Err(E)`: The window could not be opened or activated
-fn create_window(
-    cx: &mut gpui_kit::AsyncApp,
-    window_index: usize,
-    saved_bounds: Option<&fulgur::state::SerializedWindowBounds>,
-) -> anyhow::Result<()> {
-    let (window_bounds, saved_display_id) = match saved_bounds {
-        Some(b) => (Some(b.to_gpui_bounds()), b.display_id),
-        None => (None, None),
-    };
-    let display_id = if let Some(saved_id) = saved_display_id {
-        cx.update(|cx| {
-            cx.displays()
-                .into_iter()
-                .find(|display| u64::from(display.id()) == u64::from(saved_id))
-                .map(|display| display.id())
-        })
-    } else {
-        None
-    };
-    let window_options = gpui_kit::WindowOptions {
-        window_bounds,
-        display_id,
-        #[cfg(target_os = "linux")]
-        app_id: Some("Fun Editor".to_string()),
-        #[cfg(target_os = "linux")]
-        window_decorations: Some(gpui_kit::WindowDecorations::Client),
-        ..gpui_kit::component::TitleBar::window_options()
-    };
-    let window = cx.open_window(window_options, |window, cx| {
-        window.set_window_title("Fun Editor");
-        let window_id = window.window_handle().window_id();
-        let view = fulgur::Fulgur::new(
-            window,
-            cx,
-            window_id,
-            fulgur::WindowInit::Restore(window_index),
-        );
-        cx.update_global::<fulgur::window_manager::WindowManager, _>(|manager, _| {
-            manager.register(window_id, view.downgrade());
-        });
-        view.update(cx, |fulgur, cx| fulgur.focus_active_tab(window, cx));
-        let root = cx.new(|cx| gpui_kit::component::Root::new(view.clone(), window, cx));
-        let view_clone = view.clone();
-        window.on_window_should_close(cx, move |window, cx| {
-            view_clone.update(cx, |fulgur, cx| {
-                fulgur.on_window_close_requested(window, cx)
-            })
-        });
-        root
-    })?;
-    window.update(cx, |_, window, _| {
-        window.activate_window();
-    })?;
-    // Files can only open once the window's `Root` is mounted: a file that is already
-    // open with unsaved changes prompts through a dialog, which the `Root` hosts.
-    cx.update(fulgur::Fulgur::deliver_external_open_requests);
-    Ok(())
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::{has_url_scheme, is_launcher_flag, is_read_only_requested, url_to_path};
-    use gpui_kit::AssetSource;
-    use gpui_kit::assets::IconName;
-    use tempfile::TempDir;
+#[cfg(test)]
+mod asset_tests {
+    use gpui_kit::{AssetSource, assets::IconName};
 
     #[test]
     fn checked_indicator_is_in_the_application_assets() {
@@ -543,123 +306,5 @@ mod tests {
                 "empty icon: {path}"
             );
         }
-    }
-
-    /// Build a command line from string slices.
-    ///
-    /// ### Arguments
-    /// - `args`: The arguments, starting with the program name
-    ///
-    /// ### Returns
-    /// - `Vec<String>`: The owned command line
-    fn command_line(args: &[&str]) -> Vec<String> {
-        args.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn test_read_only_flag_is_detected_anywhere_after_the_program_name() {
-        assert!(is_read_only_requested(&command_line(&[
-            "fulgur",
-            "--read-only",
-            "a.txt"
-        ])));
-        assert!(is_read_only_requested(&command_line(&[
-            "fulgur",
-            "a.txt",
-            "--read-only"
-        ])));
-    }
-
-    #[test]
-    fn test_read_only_flag_is_not_detected_when_absent_or_as_the_program_name() {
-        assert!(!is_read_only_requested(&command_line(&["fulgur", "a.txt"])));
-        assert!(!is_read_only_requested(&command_line(&["--read-only"])));
-    }
-
-    #[test]
-    fn test_launcher_flags_are_not_file_paths() {
-        assert!(is_launcher_flag("--read-only"));
-        assert!(is_launcher_flag("--new-tab"));
-        assert!(is_launcher_flag("--new-window"));
-        assert!(!is_launcher_flag("a.txt"));
-    }
-
-    #[test]
-    fn test_url_to_path_returns_file_for_existing_file_url() {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let file_path = dir.path().join("hello world.txt");
-        std::fs::write(&file_path, "content").expect("failed to write temp file");
-
-        let path_string = file_path.to_string_lossy();
-        let encoded = urlencoding::encode(&path_string);
-        let file_url = format!("file://{encoded}");
-
-        let resolved = url_to_path(&file_url);
-        assert!(
-            resolved.is_some(),
-            "existing file URL should resolve to a local path"
-        );
-    }
-
-    #[test]
-    fn test_url_to_path_accepts_bare_absolute_path() {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let file_path = dir.path().join("plain.txt");
-        std::fs::write(&file_path, "content").expect("failed to write temp file");
-
-        let resolved = url_to_path(&file_path.to_string_lossy());
-        assert!(
-            resolved.is_some(),
-            "a bare absolute path should resolve without a file:// prefix"
-        );
-    }
-
-    #[test]
-    fn test_url_to_path_rejects_invalid_percent_encoded_url() {
-        let invalid = "file://%E0%A4%A";
-        assert!(
-            url_to_path(invalid).is_none(),
-            "invalid percent-encoded URL must be rejected"
-        );
-    }
-
-    #[test]
-    fn test_url_to_path_rejects_non_existing_target() {
-        let missing_url = "file:///this/path/does/not/exist.txt";
-        assert!(
-            url_to_path(missing_url).is_none(),
-            "non-existing targets must not be returned as openable file paths"
-        );
-    }
-
-    #[test]
-    fn test_url_to_path_rejects_non_file_scheme() {
-        assert!(
-            url_to_path("http://example.com/etc/passwd").is_none(),
-            "non-file URL schemes must be rejected"
-        );
-        assert!(
-            url_to_path("javascript:alert(1)").is_none(),
-            "opaque non-file schemes must be rejected"
-        );
-    }
-
-    #[test]
-    fn test_url_to_path_rejects_relative_path() {
-        assert!(
-            url_to_path("../sensitive").is_none(),
-            "relative paths must be rejected so they cannot resolve against cwd"
-        );
-    }
-
-    #[test]
-    fn test_has_url_scheme_classification() {
-        assert!(has_url_scheme("http://example.com"));
-        assert!(has_url_scheme("file:///tmp/x"));
-        assert!(has_url_scheme("mailto:a@b.com"));
-        assert!(!has_url_scheme("/Users/me/file.txt"));
-        assert!(!has_url_scheme("C:/Users/me/file.txt"));
-        assert!(!has_url_scheme("../relative"));
-        assert!(!has_url_scheme("/tmp/a:b"));
     }
 }

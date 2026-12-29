@@ -7,15 +7,15 @@ mod validation;
 use crate::fulgur::{
     Fulgur,
     settings::{MAX_PROFILES, new_profile_id},
+    utils::crypto_helper::public_key_fingerprint,
 };
-use form_state::{DEVICE_KEY_PLACEHOLDER, KeyRollback, ProfileFormState};
+use form_state::{KeyRollback, ProfileFormState};
 use gpui_kit::component::{
     Sizable, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::InputState,
     notification::NotificationType,
-    v_flex,
 };
 use gpui_kit::{AppContext, Context, ParentElement, SharedString, Styled, Window, div, px};
 use handlers::{
@@ -67,6 +67,7 @@ impl Fulgur {
             initial_url,
             initial_email,
             initial_dedup,
+            own_key_fingerprint,
         ) = match profile_id.and_then(|id| {
             self.settings
                 .app_settings
@@ -82,6 +83,7 @@ impl Fulgur {
                 profile.server_url.unwrap_or_default(),
                 profile.email.unwrap_or_default(),
                 profile.is_deduplication,
+                profile.public_key.as_deref().map(public_key_fingerprint),
             ),
             None => (
                 new_profile_id(),
@@ -91,6 +93,7 @@ impl Fulgur {
                 String::new(),
                 String::new(),
                 true,
+                None,
             ),
         };
 
@@ -110,12 +113,13 @@ impl Fulgur {
                 .default_value(initial_email)
         });
         let device_key_input = cx.new(|cx| {
-            if is_new {
-                InputState::new(window, cx).placeholder(DEVICE_KEY_PLACEHOLDER)
-            } else {
-                InputState::new(window, cx)
-                    .default_value(SharedString::from(DEVICE_KEY_PLACEHOLDER))
-            }
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(crate::fulgur::i18n::text(if is_new {
+                    "Device key"
+                } else {
+                    "Leave empty to keep the saved key"
+                }))
         });
 
         let state = Arc::new(ProfileFormState {
@@ -127,11 +131,12 @@ impl Fulgur {
             device_key_input,
             is_active: Arc::new(Mutex::new(initial_active)),
             is_deduplication: Arc::new(Mutex::new(initial_dedup)),
+            remove_device_key: Arc::new(Mutex::new(false)),
             device_key_rollback: Arc::new(Mutex::new(KeyRollback::NoWrite)),
+            own_key_fingerprint,
         });
 
         let entity = cx.entity();
-        let viewport_height = window.viewport_size().height;
         let title: SharedString = if is_new {
             "Add Fulgurant instance"
         } else {
@@ -150,22 +155,12 @@ impl Fulgur {
             let entity_begin = entity.clone();
             let entity_delete = entity.clone();
             let entity_cancel = entity.clone();
-            #[cfg(target_os = "linux")]
-            let sheet_overhead = px(220.0);
-            #[cfg(not(target_os = "linux"))]
-            let sheet_overhead = px(170.0);
-            let max_height = px((viewport_height - sheet_overhead).into());
             sheet
                 .title(title.clone())
                 .size(px(440.))
                 .overlay(true)
                 .on_close(move |_, _, _| handle_dismiss(&state_for_close))
-                .child(
-                    v_flex()
-                        .gap_3()
-                        .h(max_height)
-                        .child(render_form_body(&state_for_body, cx)),
-                )
+                .child(render_form_body(&state_for_body, cx))
                 .footer({
                     let mut footer = h_flex().w_full().gap_2().justify_between();
                     if is_new {

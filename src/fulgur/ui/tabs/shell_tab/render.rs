@@ -1,3 +1,4 @@
+// Modified for Fun Editor. Original Fulgur license and notices apply.
 //! Paint the VT100 screen on a fixed cell grid and route text input to the PTY.
 mod mouse;
 mod reconnect;
@@ -234,16 +235,25 @@ impl ShellView {
         )
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, line_height: Pixels, cx: &mut Context<Self>) {
+    /// Whole history lines `event` scrolls, keeping partial wheel and
+    /// trackpad deltas for the next event.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "one wheel event moves far fewer than i32::MAX lines"
+    )]
+    fn wheel_lines(&mut self, event: &ScrollEvent, line_height: Pixels) -> i32 {
         self.scroll_remainder +=
             f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height).max(1.);
         let lines = self.scroll_remainder.trunc();
         self.scroll_remainder -= lines;
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "one wheel event moves far fewer than i32::MAX lines"
-        )]
-        self.scroll_lines(lines as i32, cx);
+        lines as i32
+    }
+
+    /// Scroll the history under the pointer. A selection drag takes the wheel
+    /// earlier, in the capture phase of `mouse::track_drag`.
+    fn on_scroll(&mut self, event: &ScrollEvent, line_height: Pixels, cx: &mut Context<Self>) {
+        let lines = self.wheel_lines(event, line_height);
+        self.scroll_lines(lines, cx);
     }
 }
 
@@ -335,11 +345,18 @@ impl Render for ShellView {
                         return;
                     }
                     window.focus(&this.focus, cx);
-                    // A fresh press clears the old selection, even off the grid text.
+                    // A fresh press clears the old selection, even off the grid
+                    // text. Shift-click extends the last local selection from
+                    // its anchor instead, across scrolled history too.
                     if this.grid_contains(event.position)
                         && let Some((row, col)) = this.grid_hit(event.position, cell)
                     {
-                        this.begin_selection(row, col, cx);
+                        if event.modifiers.shift {
+                            this.resume_selection(row, col, cx);
+                        } else {
+                            this.begin_selection(row, col, cx);
+                        }
+                        this.watch_drag_focus(window, cx);
                     }
                     cx.notify();
                 }),

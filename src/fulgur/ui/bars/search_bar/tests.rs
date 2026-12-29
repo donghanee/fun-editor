@@ -1,12 +1,14 @@
 use super::SearchMatch;
 use super::matching::{
-    apply_replacements, find_matches, find_matches_with_scratch, first_match_from,
-    lowered_to_original, offset_after_replacements, rebuild_lowercase_text,
+    MatchBoundary, apply_replacements, find_matches, find_matches_with_scratch, first_match_from,
+    lowered_to_original, max_match_chars, offset_after_replacements, rebuild_lowercase_text,
 };
 use core::prelude::v1::test;
 
 #[cfg(feature = "gpui-test-support")]
 use super::SearchBar;
+#[cfg(feature = "gpui-test-support")]
+use super::scratch::search_scratch_capacities;
 #[cfg(feature = "gpui-test-support")]
 use crate::fulgur::Fulgur;
 #[cfg(feature = "gpui-test-support")]
@@ -24,7 +26,36 @@ fn create_match(start: usize, end: usize) -> SearchMatch {
 
 #[cfg(feature = "gpui-test-support")]
 #[cfg(feature = "gpui-test-support")]
-use crate::test_support::{setup_fulgur, setup_fulgur_with_root};
+use crate::test_support::{fold_from_first_line, setup_fulgur, setup_fulgur_with_root};
+
+/// Create the active tab's search bar, hidden, and get the content it searches
+///
+/// ### Arguments
+/// - `fulgur`: The window entity
+/// - `window`: The window context
+/// - `cx`: The application context
+///
+/// ### Returns
+/// - `(Entity<SearchBar>, Entity<EditorState>)`: The active tab's bar and editor content
+#[cfg(feature = "gpui-test-support")]
+pub(super) fn active_tab_search_bar(
+    fulgur: &Entity<Fulgur>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> (Entity<SearchBar>, Entity<EditorState>) {
+    fulgur.update(cx, |this, cx| {
+        let tab_id = this.active_tab_id.expect("expected an active tab");
+        let content = this
+            .get_active_editor_tab(cx)
+            .expect("expected active editor tab")
+            .content
+            .clone();
+        let bar = this
+            .ensure_search_bar(tab_id, window, cx)
+            .expect("expected the active tab to be an editor tab");
+        (bar, content)
+    })
+}
 
 /// Set up a `Fulgur` window and return its search bar plus the active editor's content.
 #[cfg(feature = "gpui-test-support")]
@@ -37,15 +68,8 @@ fn setup_search(
     VisualTestContext,
 ) {
     let (fulgur, mut visual_cx) = setup_fulgur(cx);
-    let (search_bar, content) = visual_cx.update(|_window, cx| {
-        let this = fulgur.read(cx);
-        let content = this
-            .get_active_editor_tab(cx)
-            .expect("expected active editor tab")
-            .content
-            .clone();
-        (this.search_bar.clone(), content)
-    });
+    let (search_bar, content) =
+        visual_cx.update(|window, cx| active_tab_search_bar(&fulgur, window, cx));
     (fulgur, search_bar, content, visual_cx)
 }
 
@@ -62,15 +86,8 @@ fn setup_search_with_root(
     cx: &mut TestAppContext,
 ) -> (Entity<SearchBar>, Entity<EditorState>, VisualTestContext) {
     let (fulgur, mut visual_cx) = setup_fulgur_with_root(cx);
-    let (search_bar, content) = visual_cx.update(|_window, cx| {
-        let this = fulgur.read(cx);
-        let content = this
-            .get_active_editor_tab(cx)
-            .expect("expected active editor tab")
-            .content
-            .clone();
-        (this.search_bar.clone(), content)
-    });
+    let (search_bar, content) =
+        visual_cx.update(|window, cx| active_tab_search_bar(&fulgur, window, cx));
     (search_bar, content, visual_cx)
 }
 
@@ -486,6 +503,7 @@ fn test_find_matches_with_scratch_matches_baseline() {
     let mut lowercase_offsets_scratch = Vec::new();
     let with_scratch = find_matches_with_scratch(
         text,
+        0,
         query,
         false,
         false,
@@ -504,6 +522,7 @@ fn test_find_matches_with_scratch_rebuilds_offsets_between_calls() {
     let mut length_changes_scratch = Vec::new();
     let first = find_matches_with_scratch(
         "\u{1E9E}\u{1E9E} line1\nline2\nline3",
+        0,
         "line",
         false,
         false,
@@ -515,6 +534,7 @@ fn test_find_matches_with_scratch_rebuilds_offsets_between_calls() {
 
     let second = find_matches_with_scratch(
         "short",
+        0,
         "sh",
         false,
         false,
@@ -524,6 +544,56 @@ fn test_find_matches_with_scratch_rebuilds_offsets_between_calls() {
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].start, 0);
     assert_eq!(second[0].end, 2);
+}
+
+#[test]
+fn test_a_scan_from_an_offset_is_the_tail_of_a_full_scan() {
+    let text = "Foo foo_bar \u{1E9E}FOO\u{130}foo xfoo foo\nfo\u{C9}foo";
+    let mut lowercase_text = String::new();
+    let mut length_changes = Vec::new();
+    for (query, match_case, match_whole_word) in [
+        ("foo", false, false),
+        ("foo", false, true),
+        ("FOO", true, false),
+        ("i\u{307}foo", false, false),
+        ("oo", false, true),
+    ] {
+        let full = find_matches(text, query, match_case, match_whole_word);
+        for (scan_from, _) in text.char_indices() {
+            let tail = find_matches_with_scratch(
+                text,
+                scan_from,
+                query,
+                match_case,
+                match_whole_word,
+                &mut lowercase_text,
+                &mut length_changes,
+            );
+            let expected: Vec<(usize, usize)> = full
+                .iter()
+                .filter(|search_match| search_match.start >= scan_from)
+                .map(|search_match| (search_match.start, search_match.end))
+                .collect();
+            let actual: Vec<(usize, usize)> = tail
+                .iter()
+                .map(|search_match| (search_match.start, search_match.end))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "query {query:?} scanned from {scan_from} must keep the full scan's tail"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_max_match_chars_covers_both_forms_of_the_query() {
+    assert_eq!(max_match_chars("foo"), 3);
+    assert_eq!(
+        max_match_chars("\u{130}x"),
+        3,
+        "`\u{130}` lowercases to two characters"
+    );
 }
 
 #[test]
@@ -562,14 +632,24 @@ fn test_lowercase_rebuild_records_only_the_length_changing_characters() {
 ///
 /// ### Arguments
 /// - `text`: The original source text
+/// - `boundary`: Which end of a match the offsets mark, deciding where a byte inside a
+///   multi-character expansion maps
 ///
 /// ### Returns
 /// - `Vec<usize>`: The original byte offset of every lowercased byte, plus the text end
-fn dense_lowered_to_original_map(text: &str) -> Vec<usize> {
+fn dense_lowered_to_original_map(text: &str, boundary: MatchBoundary) -> Vec<usize> {
     let mut offsets = Vec::new();
     for (original_offset, ch) in text.char_indices() {
-        let lowered_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
-        offsets.extend(std::iter::repeat_n(original_offset, lowered_len));
+        let mut lowered_char_offset = 0;
+        for lowered_ch in ch.to_lowercase() {
+            let mapped = if lowered_char_offset > 0 && boundary == MatchBoundary::End {
+                original_offset + ch.len_utf8()
+            } else {
+                original_offset
+            };
+            offsets.extend(std::iter::repeat_n(mapped, lowered_ch.len_utf8()));
+            lowered_char_offset += lowered_ch.len_utf8();
+        }
     }
     offsets.push(text.len());
     offsets
@@ -581,22 +661,58 @@ fn test_lowered_to_original_agrees_with_a_dense_map_across_unicode() {
         .filter(|ch| !ch.to_lowercase().eq(std::iter::once(*ch)))
         .flat_map(|ch| [ch, 'x'])
         .collect();
-    let dense = dense_lowered_to_original_map(&text);
     let mut lowercase_text = String::new();
     let mut length_changes = Vec::new();
 
     rebuild_lowercase_text(&text, &mut lowercase_text, &mut length_changes);
 
-    assert_eq!(dense.len(), lowercase_text.len() + 1);
-    for (lowered_offset, expected) in dense.iter().enumerate() {
-        if lowercase_text.is_char_boundary(lowered_offset) {
+    for boundary in [MatchBoundary::Start, MatchBoundary::End] {
+        let dense = dense_lowered_to_original_map(&text, boundary);
+        assert_eq!(dense.len(), lowercase_text.len() + 1);
+        for (lowered_offset, expected) in dense.iter().enumerate() {
+            if lowercase_text.is_char_boundary(lowered_offset) {
+                assert_eq!(
+                    lowered_to_original(lowered_offset, &length_changes, boundary),
+                    *expected,
+                    "{boundary:?} lowered offset {lowered_offset} must map like the dense map"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_find_matches_case_insensitive_matches_every_sigma_form() {
+    let upper = "\u{39F}\u{394}\u{39F}\u{3A3}";
+    let lower_final = "\u{3BF}\u{3B4}\u{3BF}\u{3C2}";
+    let lower_medial = "\u{3BF}\u{3B4}\u{3BF}\u{3C3}";
+    for query in [upper, lower_final, lower_medial] {
+        for word in [upper, lower_final, lower_medial] {
+            let text = format!("{word} x");
+            let ranges: Vec<(usize, usize)> = find_matches(&text, query, false, true)
+                .iter()
+                .map(|search_match| (search_match.start, search_match.end))
+                .collect();
             assert_eq!(
-                lowered_to_original(lowered_offset, &length_changes),
-                *expected,
-                "lowered offset {lowered_offset} must map like the dense map"
+                ranges,
+                vec![(0, word.len())],
+                "query {query:?} must find {word:?} case-insensitively"
             );
         }
     }
+}
+
+#[test]
+fn test_find_matches_case_insensitive_end_inside_expansion_covers_the_character() {
+    // `\u{130}` lowercases to `i` + U+0307, so a match of `i` ends inside its expansion.
+    let text = "\u{130}stanbul";
+    let matches = find_matches(text, "i", false, false);
+    let ranges: Vec<(usize, usize)> = matches
+        .iter()
+        .map(|search_match| (search_match.start, search_match.end))
+        .collect();
+    assert_eq!(ranges, vec![(0, '\u{130}'.len_utf8())]);
+    assert_eq!(apply_replacements(&matches, text, "x"), "xstanbul");
 }
 
 #[test]
@@ -778,11 +894,11 @@ fn test_match_case_toggle_filters_results(cx: &mut TestAppContext) {
             });
 
             bar.match_case = false;
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 3);
 
             bar.match_case = true;
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 1);
         });
     });
@@ -803,11 +919,11 @@ fn test_match_whole_word_toggle_filters_results(cx: &mut TestAppContext) {
             });
 
             bar.match_whole_word = false;
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 4);
 
             bar.match_whole_word = true;
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 2);
         });
     });
@@ -828,7 +944,7 @@ fn test_no_match_state_when_query_not_found(cx: &mut TestAppContext) {
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("zzz", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
 
             assert!(bar.search_matches.is_empty());
             assert!(bar.current_match_index.is_none());
@@ -850,7 +966,7 @@ fn test_close_search_clears_match_state(cx: &mut TestAppContext) {
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 3);
             assert!(bar.current_match_index.is_some());
 
@@ -879,18 +995,49 @@ fn test_gpui_search_next_previous_wrap_and_cursor(cx: &mut TestAppContext) {
             bar.search_matches = vec![create_match(0, 1), create_match(4, 5), create_match(8, 9)];
             bar.current_match_index = Some(2);
 
-            bar.search_next(Some(content.clone()), cx);
+            bar.search_next(cx);
             assert_eq!(bar.current_match_index, Some(0));
             let cursor = content.read(cx).cursor_position();
             assert_eq!(cursor.line, 0);
             assert_eq!(cursor.character, 0);
 
-            bar.search_previous(Some(content.clone()), cx);
+            bar.search_previous(cx);
             assert_eq!(bar.current_match_index, Some(2));
             let cursor = content.read(cx).cursor_position();
             assert_eq!(cursor.line, 2);
             assert_eq!(cursor.character, 0);
         });
+    });
+}
+
+#[cfg(feature = "gpui-test-support")]
+#[gpui_kit::test]
+fn test_search_next_unfolds_a_folded_match(cx: &mut TestAppContext) {
+    let (search_bar, content, mut visual_cx) = setup_search_with_root(cx);
+
+    visual_cx.update(|window, cx| {
+        content.update(cx, |content, cx| {
+            content.set_value("aaa\nbbb\nccc", window, cx);
+        });
+    });
+    fold_from_first_line(&content, 2, &mut visual_cx);
+
+    visual_cx.update(|_window, cx| {
+        search_bar.update(cx, |bar, cx| {
+            bar.search_matches = vec![create_match(0, 1), create_match(4, 5)];
+            bar.current_match_index = Some(0);
+            bar.search_next(cx);
+        });
+        let content = content.read(cx);
+        assert!(
+            !content.display_map().is_folded_at(0),
+            "the fold hiding the match must open"
+        );
+        assert_eq!(
+            content.cursor(),
+            4,
+            "the caret must land on the match, not on the fold boundary"
+        );
     });
 }
 
@@ -916,11 +1063,11 @@ fn test_gpui_replace_current_updates_text_and_matches(cx: &mut TestAppContext) {
                 input.set_value("baz", window, cx);
             });
 
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 2);
             assert_eq!(bar.current_match_index, Some(0));
 
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
 
             let text = content.read(cx).text().to_string();
             assert_eq!(text, "baz bar foo");
@@ -966,11 +1113,11 @@ fn replace_current_twice(
             bar.replace_input.update(cx, |input, cx| {
                 input.set_value(replacement, window, cx);
             });
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
         });
         let after_first = content.read(cx).text().to_string();
         search_bar.update(cx, |bar, cx| {
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
         });
         let after_second = content.read(cx).text().to_string();
         (after_first, after_second)
@@ -1018,7 +1165,7 @@ fn test_replace_current_puts_the_caret_after_the_replacement(cx: &mut TestAppCon
             bar.replace_input.update(cx, |input, cx| {
                 input.set_value("foobar", window, cx);
             });
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
 
             assert_eq!(bar.search_matches.len(), 2);
             assert_eq!(bar.current_match_index, Some(1));
@@ -1047,10 +1194,10 @@ fn test_gpui_replace_all_whole_word_only(cx: &mut TestAppContext) {
                 input.set_value("done", window, cx);
             });
 
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 2);
 
-            bar.replace_all(Some(content.clone()), window, cx);
+            bar.replace_all(window, cx);
 
             let text = content.read(cx).text().to_string();
             assert_eq!(text, "done testing done");
@@ -1083,7 +1230,7 @@ fn test_gpui_replace_all_preserves_undo_history(cx: &mut TestAppContext) {
             bar.replace_input.update(cx, |input, cx| {
                 input.set_value("gamma", window, cx);
             });
-            bar.replace_all(Some(content.clone()), window, cx);
+            bar.replace_all(window, cx);
         });
     });
     visual_cx.run_until_parked();
@@ -1129,7 +1276,7 @@ fn test_gpui_replace_current_recomputes_after_buffer_edit(cx: &mut TestAppContex
                 input.set_value("x", window, cx);
             });
 
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 2);
             // Point at the second match, whose offset (11) is about to go stale.
             bar.current_match_index = Some(1);
@@ -1140,7 +1287,7 @@ fn test_gpui_replace_current_recomputes_after_buffer_edit(cx: &mut TestAppContex
                 content.set_value("alpha", window, cx);
             });
 
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
 
             let text = content.read(cx).text().to_string();
             assert_eq!(text, "x");
@@ -1169,7 +1316,7 @@ fn test_gpui_replace_all_recomputes_after_buffer_edit(cx: &mut TestAppContext) {
                 input.set_value("baz", window, cx);
             });
 
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 3);
 
             // Shrink the buffer without refreshing matches; offsets 4 and 8 are
@@ -1178,7 +1325,7 @@ fn test_gpui_replace_all_recomputes_after_buffer_edit(cx: &mut TestAppContext) {
                 content.set_value("foo", window, cx);
             });
 
-            bar.replace_all(Some(content.clone()), window, cx);
+            bar.replace_all(window, cx);
 
             let text = content.read(cx).text().to_string();
             assert_eq!(text, "baz");
@@ -1206,10 +1353,10 @@ fn test_gpui_replace_all_case_sensitive_non_whole_word(cx: &mut TestAppContext) 
                 input.set_value("b", window, cx);
             });
 
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 3);
 
-            bar.replace_all(Some(content.clone()), window, cx);
+            bar.replace_all(window, cx);
 
             let text = content.read(cx).text().to_string();
             assert_eq!(text, "bb");
@@ -1251,7 +1398,7 @@ fn open_bar_on_scrolled_document(
 
     visual_cx.update(|window, cx| {
         search_bar.update(cx, |bar, cx| {
-            bar.toggle(Some(content.clone()), window, cx);
+            bar.toggle(window, cx);
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
@@ -1307,7 +1454,7 @@ fn test_replace_current_edits_only_the_match(cx: &mut TestAppContext) {
             bar.replace_input.update(cx, |input, cx| {
                 input.set_value("quux", window, cx);
             });
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
         });
     });
     visual_cx.run_until_parked();
@@ -1338,7 +1485,7 @@ fn test_replace_current_keeps_the_view_when_the_next_match_is_visible(cx: &mut T
 
     visual_cx.update(|window, cx| {
         search_bar.update(cx, |bar, cx| {
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
         });
     });
     visual_cx.run_until_parked();
@@ -1388,7 +1535,7 @@ fn test_replace_current_is_one_undoable_edit(cx: &mut TestAppContext) {
             bar.replace_input.update(cx, |input, cx| {
                 input.set_value("gamma", window, cx);
             });
-            bar.replace_current(Some(content.clone()), window, cx);
+            bar.replace_current(window, cx);
         });
     });
     visual_cx.run_until_parked();
@@ -1421,7 +1568,7 @@ fn test_replace_all_keeps_the_scroll_offset_and_the_caret(cx: &mut TestAppContex
 
     visual_cx.update(|window, cx| {
         search_bar.update(cx, |bar, cx| {
-            bar.replace_all(Some(content.clone()), window, cx);
+            bar.replace_all(window, cx);
         });
     });
     visual_cx.run_until_parked();
@@ -1461,7 +1608,12 @@ fn painted_ranges(
     content: &Entity<EditorState>,
     cx: &gpui_kit::App,
 ) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
-    match bar.match_decorations.get(&content.entity_id()) {
+    assert_eq!(
+        bar.editor.upgrade().as_ref(),
+        Some(content),
+        "a bar only paints its own editor"
+    );
+    match &bar.match_decorations {
         Some(decorations) => (
             decorations.all.get_ranges(cx),
             decorations.current.get_ranges(cx),
@@ -1484,7 +1636,7 @@ fn test_search_paints_every_match_and_accents_the_current_one(cx: &mut TestAppCo
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
 
             assert_eq!(bar.current_match_index, Some(0));
             let (all, current) = painted_ranges(bar, &content, cx);
@@ -1508,14 +1660,14 @@ fn test_navigation_moves_the_accented_match(cx: &mut TestAppContext) {
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
 
-            bar.search_next(Some(content.clone()), cx);
+            bar.search_next(cx);
             let (all, current) = painted_ranges(bar, &content, cx);
             assert_eq!(current, vec![4..7]);
             assert_eq!(all, vec![0..3, 4..7, 8..11]);
 
-            bar.search_previous(Some(content.clone()), cx);
+            bar.search_previous(cx);
             let (all, current) = painted_ranges(bar, &content, cx);
             assert_eq!(current, vec![0..3]);
             assert_eq!(all, vec![0..3, 4..7, 8..11]);
@@ -1537,11 +1689,15 @@ fn test_navigation_rewrites_only_the_current_match_decoration(cx: &mut TestAppCo
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
-            bar.match_decorations[&content.entity_id()].all.clear(cx);
+            bar.perform_search(cx);
+            bar.match_decorations
+                .as_ref()
+                .expect("expected painted decorations")
+                .all
+                .clear(cx);
 
-            bar.search_next(Some(content.clone()), cx);
-            bar.search_previous(Some(content.clone()), cx);
+            bar.search_next(cx);
+            bar.search_previous(cx);
 
             let (all, current) = painted_ranges(bar, &content, cx);
             assert_eq!(
@@ -1589,9 +1745,12 @@ fn test_current_match_collection_outranks_the_all_matches_collection(cx: &mut Te
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
 
-            let decorations = &bar.match_decorations[&content.entity_id()];
+            let decorations = bar
+                .match_decorations
+                .as_ref()
+                .expect("expected painted decorations");
             assert!(
                 decoration_collection_rank(&decorations.current)
                     < decoration_collection_rank(&decorations.all),
@@ -1615,17 +1774,16 @@ fn test_close_frees_the_scan_buffers(cx: &mut TestAppContext) {
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
-            assert!(bar.search_text_scratch.capacity() > 0);
-            assert!(bar.search_lowercase_text_scratch.capacity() > 0);
-            assert!(bar.search_length_changes_scratch.capacity() > 0);
+            bar.perform_search(cx);
+            let (text, lowercase_text, length_changes) = search_scratch_capacities();
+            assert!(text > 0);
+            assert!(lowercase_text > 0);
+            assert!(length_changes > 0);
             assert!(bar.search_matches.capacity() > 0);
 
             bar.close(cx);
 
-            assert_eq!(bar.search_text_scratch.capacity(), 0);
-            assert_eq!(bar.search_lowercase_text_scratch.capacity(), 0);
-            assert_eq!(bar.search_length_changes_scratch.capacity(), 0);
+            assert_eq!(search_scratch_capacities(), (0, 0, 0));
             assert_eq!(bar.search_matches.capacity(), 0);
         });
     });
@@ -1645,7 +1803,7 @@ fn test_close_search_clears_match_decorations(cx: &mut TestAppContext) {
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 3);
 
             bar.close(cx);
@@ -1671,13 +1829,13 @@ fn test_clearing_the_query_clears_match_decorations(cx: &mut TestAppContext) {
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("foo", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
             assert_eq!(bar.search_matches.len(), 3);
 
             bar.search_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
+            bar.perform_search(cx);
 
             let (all, current) = painted_ranges(bar, &content, cx);
             assert_eq!(all, [] as [std::ops::Range<usize>; 0]);
@@ -1701,10 +1859,10 @@ fn test_decoration_collections_are_reused_across_searches(cx: &mut TestAppContex
                 bar.search_input.update(cx, |input, cx| {
                     input.set_value(query, window, cx);
                 });
-                bar.perform_search(Some(content.clone()), cx);
+                bar.perform_search(cx);
             }
 
-            assert_eq!(bar.match_decorations.len(), 1);
+            assert!(bar.match_decorations.is_some());
             // The intermediate "bar" search left the cursor on the first "bar",
             // so the final "foo" search resumes from the second occurrence.
             let (all, current) = painted_ranges(bar, &content, cx);
@@ -1731,12 +1889,45 @@ fn test_replace_all_clears_match_decorations(cx: &mut TestAppContext) {
             bar.replace_input.update(cx, |input, cx| {
                 input.set_value("baz", window, cx);
             });
-            bar.perform_search(Some(content.clone()), cx);
-            bar.replace_all(Some(content.clone()), window, cx);
+            bar.perform_search(cx);
+            bar.replace_all(window, cx);
 
             let (all, current) = painted_ranges(bar, &content, cx);
             assert_eq!(all, [] as [std::ops::Range<usize>; 0]);
             assert_eq!(current, [] as [std::ops::Range<usize>; 0]);
         });
+    });
+}
+
+#[cfg(feature = "gpui-test-support")]
+#[gpui_kit::test]
+fn test_a_shared_state_change_repaints_the_matches(cx: &mut TestAppContext) {
+    use crate::fulgur::shared_state::SharedAppState;
+    use gpui_kit::BorrowAppContext;
+
+    let (_fulgur, search_bar, content, mut visual_cx) = setup_search(cx);
+    visual_cx.update(|window, cx| {
+        content.update(cx, |content, cx| {
+            content.set_value("foo foo", window, cx);
+        });
+        search_bar.update(cx, |bar, cx| {
+            bar.show_search = true;
+            bar.search_input.update(cx, |input, cx| {
+                input.set_value("foo", window, cx);
+            });
+            bar.perform_search(cx);
+            bar.clear_match_decorations(cx);
+        });
+    });
+
+    visual_cx.update(|_window, cx| {
+        cx.update_global::<SharedAppState, _>(|_, _| {});
+    });
+    visual_cx.run_until_parked();
+
+    visual_cx.update(|_window, cx| {
+        let (all, current) = painted_ranges(search_bar.read(cx), &content, cx);
+        assert_eq!(current, vec![0..3]);
+        assert_eq!(all, vec![0..3, 4..7]);
     });
 }

@@ -1,16 +1,15 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
-use super::super::{EncodedContents, encode_for_save};
-use super::completion::SaveCompletion;
+use super::super::SaveContinuation;
+use super::completion::{SaveCompletion, SavedSnapshot};
+use super::queue::QueuedSave;
+use super::save_as_duplicates::canonical_destination;
+use super::snapshot::{EncodedSave, SaveSnapshot};
+use crate::fulgur::ui::components_utils::UTF_8;
+use crate::fulgur::ui::dialogs::lossy_save::LossySaveReason;
 use crate::fulgur::ui::tabs::tab::TabId;
-use crate::fulgur::{
-    Fulgur,
-    editor_tab::{TabLocation, content_fingerprint_from_str},
-    state::file_modified_system_time,
-    tab::Tab,
-    ui::components_utils::UNTITLED,
-    utils::atomic_write::atomic_write_file,
-};
+use crate::fulgur::{Fulgur, tab::Tab, utils::atomic_write::atomic_write_file};
 use gpui_kit::{App, Context, Window};
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 impl Fulgur {
@@ -20,48 +19,96 @@ impl Fulgur {
     /// - `window`: The window to save the file as in
     /// - `cx`: The application context
     pub fn save_file_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() || self.refuse_save_of_unloaded_remote_tab(window, cx) {
+        if self.tabs.is_empty() || self.refuse_save_of_unloaded_tab(window, cx) {
             return;
         }
-        let Some(editor_tab) = self.active_tab(cx).and_then(Tab::as_editor) else {
+        let Some(tab_id) = self
+            .active_tab(cx)
+            .and_then(Tab::as_editor)
+            .map(|editor_tab| editor_tab.id)
+        else {
             return;
         };
-        let (tab_id, encoding) = (editor_tab.id, editor_tab.encoding.clone());
+        self.save_tab_as(tab_id, None, window, cx);
+    }
+
+    /// Ask where to save an editor tab, then write it there in the background.
+    ///
+    /// ### Arguments
+    /// - `tab_id`: Stable identifier of the editor tab to save
+    /// - `on_saved`: Runs once the write succeeds and the tab points at its new file
+    /// - `window`: The window to save the file as in
+    /// - `cx`: The application context
+    pub(crate) fn save_tab_as(
+        &mut self,
+        tab_id: TabId,
+        on_saved: Option<SaveContinuation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((encoding, lossy_decode)) = self.tab_entity_of(tab_id, cx).and_then(|tab| {
+            let editor_tab = tab.read(cx).as_editor()?;
+            Some((editor_tab.encoding.clone(), editor_tab.lossy_decode))
+        }) else {
+            return;
+        };
         let Some(path_future) = self.prompt_for_save_as_path(tab_id, cx) else {
             return;
         };
         cx.spawn_in(window, async move |view, window| {
             let path = path_future.await?;
-            let contents = window
+            let snapshot = window
                 .update(|_, cx| {
                     view.update(cx, |this, cx| {
-                        this.tabs
-                            .iter()
-                            .map(|tab| tab.read(cx))
-                            .find(|tab| tab.id() == tab_id)
-                            .and_then(Tab::as_editor)
-                            .map(|editor_tab| editor_tab.content.read(cx).text().to_string())
+                        let tab = this.tab_entity_of(tab_id, cx)?;
+                        let editor_tab = tab.read(cx).as_editor()?;
+                        Some(SaveSnapshot::capture(editor_tab, cx))
                     })
                     .ok()
                     .flatten()
                 })
                 .ok()??;
-            // Re-encode with the source tab's encoding. If the text cannot be represented, defer to a confirm dialog instead of writing.
+            // Re-encode with the source tab's encoding. If the text cannot be represented, or the
+            // file was decoded lossily, defer to a confirm dialog offering UTF-8 instead of writing.
+            let prepare_encoding = if lossy_decode {
+                UTF_8.to_string()
+            } else {
+                encoding.clone()
+            };
+            let prepared = window
+                .background_executor()
+                .spawn(async move { snapshot.prepare(&prepare_encoding) })
+                .await;
+            let fingerprint = prepared.fingerprint;
             window
                 .update(|window, cx| {
-                    _ = view.update(cx, |this, cx| match encode_for_save(&contents, &encoding) {
-                        EncodedContents::Encoded(bytes) => {
-                            this.finalize_save_as(
+                    _ = view.update(cx, |this, cx| match prepared.encoded {
+                        Ok(utf8_bytes) if lossy_decode => {
+                            Self::show_lossy_save_as_dialog(
                                 tab_id,
-                                &path,
-                                (&contents, &bytes, encoding.clone()),
+                                path,
+                                (utf8_bytes, fingerprint),
+                                LossySaveReason::LossyDecode,
                                 window,
                                 cx,
                             );
                         }
-                        EncodedContents::Lossy => {
-                            this.show_lossy_save_as_dialog(
-                                tab_id, path, contents, &encoding, window, cx,
+                        Ok(bytes) => {
+                            let encoded = EncodedSave {
+                                bytes,
+                                encoding,
+                                fingerprint,
+                            };
+                            this.finalize_save_as(tab_id, &path, encoded, on_saved, window, cx);
+                        }
+                        Err(contents) => {
+                            Self::show_lossy_save_as_dialog(
+                                tab_id,
+                                path,
+                                (contents.into_bytes(), fingerprint),
+                                LossySaveReason::Unrepresentable(encoding),
+                                window,
+                                cx,
                             );
                         }
                     });
@@ -113,74 +160,97 @@ impl Fulgur {
         let old_path = self
             .tab_entity_of(tab_id, cx)
             .and_then(|tab| tab.read(cx).as_editor()?.file_path().cloned());
-        if let Some(old_path) = old_path {
-            self.unwatch_file(&old_path);
-        }
         self.update_editor_tab(tab_id, cx, |editor_tab, cx| {
-            editor_tab.location = TabLocation::Local(path.to_path_buf());
-            editor_tab.title = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(UNTITLED)
-                .to_string()
-                .into();
-            editor_tab.update_language(cx);
+            editor_tab.retarget_local(path.to_path_buf(), cx);
             cx.notify();
         });
         cx.notify();
+        // After the retarget, so the tab no longer counts as backing its old path.
+        if let Some(old_path) = old_path {
+            self.release_file_watch(&old_path, cx);
+        }
+        // The atomic write replaced the file, and inode-based backends lose a
+        // watch registered on the previous one, so register it afresh.
+        self.unwatch_file(&path.to_path_buf());
         self.watch_file(path);
         crate::fulgur::state::schedule_session_autosave(cx);
     }
 
-    /// Write a "Save as" result to disk and update the originating tab on success.
+    /// Write a "Save as" result to disk and update the originating tab on success,
+    /// or queue it behind the local write the tab already has in flight.
     ///
     /// ### Arguments
     /// - `tab_id`: Stable identifier of the editor tab that started `save_file_as`
     /// - `path`: The chosen destination path
-    /// - `snapshot`: The editor text, encoded bytes, and encoding label
+    /// - `encoded`: The encoded bytes, their encoding label, and the identity of
+    ///   the editor text they encode
+    /// - `on_saved`: Runs once the write succeeds and the tab points at its new
+    ///   file; dropped unrun when the save is refused or fails
     /// - `window`: The window context
     /// - `cx`: The application context
     pub(crate) fn finalize_save_as(
         &mut self,
         tab_id: TabId,
         path: &Path,
-        snapshot: (&str, &[u8], String),
+        encoded: EncodedSave,
+        on_saved: Option<SaveContinuation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (contents, bytes, encoding) = snapshot;
         if self.inflight_saves.contains_key(&tab_id) {
-            log::debug!(
-                "Save already in flight for tab {tab_id}; skipping Save As to {}",
-                path.display()
+            self.queue_save(
+                tab_id,
+                QueuedSave::SaveAs {
+                    path: path.to_path_buf(),
+                    encoded,
+                    on_saved,
+                },
             );
+            return;
+        }
+        let EncodedSave {
+            bytes,
+            encoding,
+            fingerprint,
+        } = encoded;
+        let destination = canonical_destination(path);
+        if self.save_as_would_overwrite_unsaved_tab(tab_id, &destination, cx) {
+            self.refuse_save_as_over_unsaved_tab(tab_id, &destination, window, cx);
             return;
         }
         log::debug!("Saving file as: {} ({} bytes)", path.display(), bytes.len());
         self.inflight_saves.insert(tab_id, path.to_path_buf());
-        let (saved_content_hash, saved_content_len) = content_fingerprint_from_str(contents);
         let completion = SaveCompletion {
             tab_id,
-            byte_len: bytes.len(),
-            saved_content_hash,
-            saved_content_len,
             path: path.to_path_buf(),
+            on_saved,
         };
-        let bytes = bytes.to_vec();
+        let saved = SavedSnapshot {
+            byte_len: bytes.len(),
+            fingerprint,
+        };
         cx.spawn_in(window, async move |view, window| {
             let write_path = completion.path.clone();
             let write_result = window
                 .background_executor()
                 .spawn(async move {
-                    atomic_write_file(&write_path, &bytes).map(|()| {
-                        std::fs::canonicalize(&write_path).unwrap_or_else(|_| write_path.clone())
+                    atomic_write_file(&write_path, &bytes).map(|written| {
+                        let canonical = std::fs::canonicalize(&write_path)
+                            .unwrap_or_else(|_| write_path.clone());
+                        (canonical, written)
                     })
                 })
                 .await;
             window
                 .update(|window, cx| {
                     _ = view.update(cx, |this, cx| {
-                        this.finish_save_as(&completion, encoding, write_result, window, cx);
+                        this.finish_save_as(
+                            &completion,
+                            (saved, encoding),
+                            write_result,
+                            window,
+                            cx,
+                        );
                     });
                 })
                 .ok();
@@ -192,59 +262,59 @@ impl Fulgur {
     ///
     /// ### Arguments
     /// - `completion`: Dispatch-time context of the save being completed
-    /// - `encoding`: The encoding label the bytes were written in
-    /// - `write_result`: The canonicalized destination path, or the write error
+    /// - `written`: The editor snapshot the bytes encode, and the encoding label
+    ///   they were written in
+    /// - `write_result`: The canonicalized destination path with the metadata of
+    ///   the written file, or the write error
     /// - `window`: The window context
     /// - `cx`: The application context
     fn finish_save_as(
         &mut self,
         completion: &SaveCompletion,
-        encoding: String,
-        write_result: anyhow::Result<PathBuf>,
+        written: (SavedSnapshot, String),
+        write_result: anyhow::Result<(PathBuf, Metadata)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tab_id = completion.tab_id;
-        let byte_len = completion.byte_len;
+        let (saved, encoding) = written;
         self.inflight_saves.remove(&tab_id);
+        let succeeded = write_result.is_ok();
         match write_result {
-            Ok(canonical_path) => {
+            Ok((canonical_path, written)) => {
                 let path = canonical_path.as_path();
                 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
                 crate::fulgur::utils::sandbox::remember(path);
                 log::debug!("File saved successfully as: {}", path.display());
                 if self.tab_entity_of(tab_id, cx).is_some() {
-                    self.record_local_file_save(path);
-                    let saved_modified = file_modified_system_time(path);
                     self.update_editor_tab(tab_id, cx, |editor_tab, cx| {
                         editor_tab.encoding = encoding;
-                        editor_tab.mark_snapshot_as_saved(
-                            completion.saved_content_hash,
-                            completion.saved_content_len,
-                            cx,
-                        );
-                        editor_tab.record_file_metadata(byte_len, saved_modified);
+                        // The new file's bytes are exactly the buffer, so nothing is lost on later saves.
+                        editor_tab.lossy_decode = false;
+                        saved.record_on(editor_tab, &written, cx);
                     });
                     self.retarget_tab_to_saved_file(tab_id, path, cx);
+                    // After the retarget, so the new path is already watched.
+                    self.record_known_disk_state(path, &written, window, cx);
+                    self.close_tabs_superseded_by_save_as(path, tab_id, window, cx);
                 } else {
                     log::warn!("Save As completed, but tab {tab_id} no longer exists");
                 }
-                self.resume_after_local_save(tab_id, window, cx);
             }
-            Err(e) => {
-                self.cancel_close_after_failed_local_save(tab_id);
-                Self::handle_failed_save(completion, &e, window, cx);
-            }
+            Err(e) => Self::handle_failed_save(completion, &e, window, cx),
         }
+        self.settle_local_save(completion, succeeded, window, cx);
     }
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests {
     #[cfg(feature = "gpui-test-support")]
+    use super::{EncodedSave, SaveSnapshot};
+    #[cfg(feature = "gpui-test-support")]
     use crate::fulgur::files::file_operations::test_helpers::setup_fulgur;
     #[cfg(feature = "gpui-test-support")]
-    use crate::fulgur::{editor_tab::TabLocation, tab::Tab};
+    use crate::fulgur::{editor_tab::TabLocation, tab::Tab, ui::components_utils::UTF_8};
     #[cfg(feature = "gpui-test-support")]
     use gpui_kit::TestAppContext;
     #[cfg(feature = "gpui-test-support")]
@@ -287,13 +357,18 @@ mod tests {
                         }
                     });
 
-                this.finalize_save_as(
-                    first_tab_id,
-                    &renamed_path,
-                    ("hello", b"hello", "UTF-8".to_string()),
-                    window,
-                    cx,
-                );
+                let prepared = this
+                    .tabs
+                    .first()
+                    .and_then(|tab| tab.read(cx).as_editor())
+                    .map(|editor_tab| SaveSnapshot::capture(editor_tab, cx).prepare(UTF_8))
+                    .expect("expected first editor tab");
+                let encoded = EncodedSave {
+                    bytes: prepared.encoded.expect("UTF-8 encodes any text"),
+                    encoding: UTF_8.to_string(),
+                    fingerprint: prepared.fingerprint,
+                };
+                this.finalize_save_as(first_tab_id, &renamed_path, encoded, None, window, cx);
                 let first_editor = this
                     .tabs
                     .first()

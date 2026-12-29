@@ -68,7 +68,7 @@ fn persist(path: &Path, url: &NSURL) -> anyhow::Result<()> {
             None,
         )
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    super::atomic_write::atomic_write_file(&bookmark_path(path)?, &data.to_vec())
+    super::atomic_write::atomic_write_file(&bookmark_path(path)?, &data.to_vec()).map(drop)
 }
 
 /// Save permission obtained by an explicit user selection. A failed bookmark

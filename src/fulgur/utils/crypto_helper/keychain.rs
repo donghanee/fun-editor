@@ -5,7 +5,9 @@ use super::backend::{
     init_keychain_backend, load_from_in_memory_keychain, save_or_remove_to_in_memory_keychain,
     should_use_in_memory_keychain,
 };
+use super::secrets_file::{load_from_secrets_file, save_or_remove_to_secrets_file};
 use super::{DEVICE_API_KEY_PREFIX, PRIVATE_KEY_PREFIX, SERVICE_NAME};
+use crate::fulgur::utils::portable;
 
 /// Build the keychain user string for a profile's private key entry.
 ///
@@ -86,6 +88,9 @@ pub(super) fn save_or_remove_to_keychain(user: &str, value: Option<&str>) -> any
         save_or_remove_to_in_memory_keychain(user, value);
         return Ok(());
     }
+    if portable::is_portable() {
+        return save_or_remove_to_secrets_file(user, value);
+    }
     init_keychain_backend()?;
     let entry = Entry::new(SERVICE_NAME, user)?;
     if let Some(value) = value
@@ -122,7 +127,8 @@ pub fn load_private_key_from_keychain(
     load_from_keychain(&private_key_user(profile_id)).map(|opt| opt.map(Zeroizing::new))
 }
 
-/// Loads a profile's device API key from the keychain.
+/// Loads a profile's device API key from the keychain, wrapped in `Zeroizing`
+/// to ensure the key material is zeroed when dropped.
 ///
 /// ### Arguments
 /// - `profile_id`: The profile id used to namespace the keychain entry.
@@ -132,11 +138,13 @@ pub fn load_private_key_from_keychain(
 ///   missing entry.
 ///
 /// ### Returns
-/// - `Ok(Some(String))`: The device API key when present.
+/// - `Ok(Some(Zeroizing<String>))`: The device API key when present.
 /// - `Ok(None)`: The keychain has no entry for this profile.
 /// - `Err(anyhow::Error)`: If the keychain access failed.
-pub fn load_device_api_key_from_keychain(profile_id: &str) -> anyhow::Result<Option<String>> {
-    load_from_keychain(&device_api_key_user(profile_id))
+pub fn load_device_api_key_from_keychain(
+    profile_id: &str,
+) -> anyhow::Result<Option<Zeroizing<String>>> {
+    load_from_keychain(&device_api_key_user(profile_id)).map(|opt| opt.map(Zeroizing::new))
 }
 
 /// Loads a value from the keychain
@@ -152,6 +160,9 @@ pub fn load_device_api_key_from_keychain(profile_id: &str) -> anyhow::Result<Opt
 pub(super) fn load_from_keychain(user: &str) -> anyhow::Result<Option<String>> {
     if should_use_in_memory_keychain() {
         return Ok(load_from_in_memory_keychain(user));
+    }
+    if portable::is_portable() {
+        return load_from_secrets_file(user);
     }
     init_keychain_backend()?;
     let entry = Entry::new(SERVICE_NAME, user)?;

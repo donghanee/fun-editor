@@ -11,8 +11,8 @@ pub use editor::{EditorSettings, MarkdownPreviewMode, MarkdownSettings};
 pub use recent_files::RecentFiles;
 pub use shell::ShellSettings;
 pub use sync::{
-    DEFAULT_PROFILE_NAME, MAX_PROFILES, ProfileId, ServerProfile, SynchronizationSettings,
-    new_profile_id,
+    DEFAULT_PROFILE_NAME, InvalidServerUrl, MAX_PROFILES, ProfileId, ServerProfile,
+    SynchronizationSettings, new_profile_id, normalize_server_url,
 };
 pub use themes::{ThemeFile, ThemeInfo, Themes};
 

@@ -14,11 +14,15 @@ mod save_ops;
 pub(crate) use encoding::read_document;
 pub use encoding::{
     DecodedContents, EncodedContents, binary_file_notice, decode_text_file,
-    detect_encoding_and_decode, encode_for_save, looks_binary,
+    detect_encoding_and_decode, encode_for_save, encode_owned_for_save, large_file_notice,
+    looks_binary,
 };
 pub use remote_types::{
     PendingRemoteOpenOutcome, RemoteBrowseResult, RemoteFileResult, RemoteOpenResult,
-    RemoteSaveContinuation, RemoteSaveRequest,
+    RemoteSaveRequest, RemoteSavedContent, SaveContinuation,
+};
+pub(crate) use save_ops::{
+    DiskChangePolicy, EncodedSave, QueuedSave, SnapshotFingerprint, disk_changed_since,
 };
 
 #[cfg(test)]

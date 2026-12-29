@@ -1,14 +1,15 @@
-// Modified for Funiz Editor. Original Fulgur license and notices apply.
-use super::WindowManager;
+// Modified for Fun Editor. Original Fulgur license and notices apply.
+use super::{
+    WindowManager,
+    mount::{fulgur_window_options, mount_fulgur_window},
+};
 use crate::fulgur::WindowInit;
 use crate::fulgur::shared_state::{AppNotification, SharedAppState};
 use crate::fulgur::ui::dialogs::application_close::CloseScope;
 use crate::fulgur::ui::tabs::tab::TabId;
 use crate::fulgur::{Fulgur, PendingSaveCloseAction};
 use gpui_kit::component::notification::NotificationType;
-use gpui_kit::{
-    App, AppContext, AsyncApp, BorrowAppContext, Context, Entity, Window, WindowOptions,
-};
+use gpui_kit::{App, AsyncApp, Context, DisplayId, Entity, Window, WindowBounds};
 
 impl Fulgur {
     /// Run the guarded window-close lifecycle for an in-app close action.
@@ -227,7 +228,7 @@ fn spawn_new_window(
 ) {
     cx.to_async()
         .spawn(async move |cx| {
-            if let Err(error) = open_registered_window(init, on_registered, cx) {
+            if let Err(error) = open_registered_window(init, None, on_registered, cx).await {
                 log::error!("Failed to open a new window: {error}");
                 cx.update(|cx| {
                     cx.global::<SharedAppState>()
@@ -245,6 +246,8 @@ fn spawn_new_window(
 ///
 /// ### Arguments
 /// - `init`: How the new window populates its tabs
+/// - `placement`: The bounds and display of a restored window; `None` lets the platform
+///   place the window
 /// - `on_registered`: Runs with the new window's `Fulgur` once it is registered
 /// - `cx`: The async application context
 ///
@@ -255,40 +258,17 @@ fn spawn_new_window(
 /// - `Ok(())`: The window is open and active
 /// - `Err(E)`: The window could not be opened, so `on_registered` never ran, or could not be
 ///   activated
-fn open_registered_window(
+pub async fn open_registered_window(
     init: WindowInit,
-    on_registered: impl FnOnce(&Entity<Fulgur>, &mut App),
+    placement: Option<(WindowBounds, Option<DisplayId>)>,
+    on_registered: impl FnOnce(&Entity<Fulgur>, &mut App) + 'static,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<()> {
-    let window_options = WindowOptions {
-        #[cfg(target_os = "linux")]
-        window_decorations: Some(gpui_kit::WindowDecorations::Client),
-        ..gpui_kit::component::TitleBar::window_options()
-    };
-    let window = cx.open_window(window_options, move |window, cx| {
-        window.set_window_title("Fun Editor");
-        let window_id = window.window_handle().window_id();
-        let view = Fulgur::new(window, cx, window_id, init);
-        cx.update_global::<WindowManager, _>(|manager, _| {
-            manager.register(window_id, view.downgrade());
-        });
-        // Notify all windows so they update their titles to include the window name
-        for weak in cx.global::<WindowManager>().get_all_windows() {
-            if let Some(entity) = weak.upgrade() {
-                entity.update(cx, |_, cx| cx.notify());
-            }
-        }
-        on_registered(&view, cx);
-        view.update(cx, |fulgur, cx| fulgur.focus_active_tab(window, cx));
-        let root = cx.new(|cx| gpui_kit::component::Root::new(view.clone(), window, cx));
-        let view_clone = view.clone();
-        window.on_window_should_close(cx, move |window, cx| {
-            view_clone.update(cx, |fulgur, cx| {
-                fulgur.on_window_close_requested(window, cx)
-            })
-        });
-        root
-    })?;
+    let window = cx
+        .open_window(fulgur_window_options(placement), move |window, cx| {
+            mount_fulgur_window(window, cx, init, on_registered).1
+        })
+        .await?;
     window.update(cx, |_, window, _| {
         window.activate_window();
     })?;

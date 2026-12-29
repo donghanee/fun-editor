@@ -5,19 +5,19 @@ mod layout_tests;
 mod renderer;
 mod viewer;
 
+use super::zoomed_block::ZoomedBlock;
 use crate::fulgur::Fulgur;
 use family::Family;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Icon, InteractiveElementExt, Sizable,
+    ActiveTheme, Icon, Sizable,
     button::{Button, ButtonVariants},
-    scroll::{ScrollableElement, ScrollbarAxis},
     text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin},
 };
 use gpui_kit::{
-    AnyElement, App, AssetSource as _, ClickEvent, Context, ImageSource, InteractiveElement,
-    IntoElement, ParentElement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, img, px,
+    App, AssetSource as _, ClickEvent, Context, ImageSource, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, img,
 };
 use markdown::mdast;
 use merman::OperationControl;
@@ -43,7 +43,10 @@ struct Diagram {
     family: Family,
 }
 
-pub(super) struct FlowchartPlugin;
+/// Draws Mermaid fences, scaled by the document zoom relative to 100%.
+pub(super) struct FlowchartPlugin {
+    pub(super) zoom: f32,
+}
 
 impl MarkdownPlugin for FlowchartPlugin {
     fn name(&self) -> &'static str {
@@ -88,6 +91,7 @@ impl MarkdownPlugin for FlowchartPlugin {
             .child(ChartPreview {
                 source: diagram.source.clone(),
                 family: diagram.family,
+                zoom: self.zoom,
             })
     }
 }
@@ -96,6 +100,7 @@ impl MarkdownPlugin for FlowchartPlugin {
 struct ChartPreview {
     source: SharedString,
     family: Family,
+    zoom: f32,
 }
 
 enum ChartState {
@@ -138,17 +143,20 @@ impl ChartState {
 
 impl RenderOnce for ChartPreview {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { source, family } = self;
+        let Self {
+            source,
+            family,
+            zoom,
+        } = self;
         let dark = cx.theme().is_dark();
         let state = window.use_keyed_state((source.clone(), usize::from(dark)), cx, |_, cx| {
             ChartState::load(source.clone(), dark, cx)
         });
         // Each block keeps its own sideways position, even beside an identical one.
-        let strip = family.min_inline_scale().map(|scale| {
-            let scroll =
-                window.use_keyed_state("mermaid-inline-scroll", cx, |_, _| ScrollHandle::new());
-            (scale, scroll.read(cx).clone())
-        });
+        let scroll = window
+            .use_keyed_state("mermaid-inline-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
         let panel = div()
             .debug_selector(|| "markdown-flowchart-panel".into())
             .flex()
@@ -204,10 +212,16 @@ impl RenderOnce for ChartPreview {
                 // The panel fits the larger of the diagram and its controls. The
                 // width is clamped along a row so the aspect ratio sets the height
                 // from the narrowed width instead of reserving the intrinsic one.
-                let body = match strip {
-                    Some((scale, scroll)) => readable_strip(image, chart, scale, &scroll),
-                    None => image.w(chart.size.width).min_w_0().into_any_element(),
-                };
+                // A dense diagram stops shrinking at its reading scale, and the
+                // enlarged view shows the rest at once.
+                let body = ZoomedBlock::new(chart.size.width, zoom)
+                    .min_scale(family.min_inline_scale())
+                    .wrap(
+                        "mermaid-inline-scroll",
+                        "markdown-flowchart-scroll",
+                        image,
+                        &scroll,
+                    );
                 panel
                     .max_w_full()
                     .child(div().w_full().flex().justify_center().child(body))
@@ -239,43 +253,4 @@ impl RenderOnce for ChartPreview {
             actions.child(Fulgur::markdown_code_block_copy(source).tooltip(family.copy_source())),
         )
     }
-}
-
-/// Shrinks a dense diagram with the column only down to its reading scale.
-///
-/// A wider column shows the diagram whole, at most at its intrinsic size. A
-/// narrower one keeps the labels at reading size and scrolls the diagram
-/// sideways with a trackpad, Shift and the wheel, or the scrollbar, while a
-/// vertical wheel or swipe keeps scrolling the document. The enlarged view
-/// shows the rest at once.
-fn readable_strip(
-    image: gpui_kit::Stateful<gpui_kit::Div>,
-    chart: &Chart,
-    min_scale: f32,
-    scroll: &ScrollHandle,
-) -> AnyElement {
-    div()
-        .relative()
-        .w(chart.size.width)
-        .min_w_0()
-        .child(
-            div()
-                .id("mermaid-inline-scroll")
-                .debug_selector(|| "markdown-flowchart-scroll".into())
-                .w_full()
-                .flex()
-                // Room for the overlay scrollbar beneath the diagram's last row.
-                .pb(px(10.))
-                .overflow_x_scroll()
-                .lock_scroll_axis()
-                .track_scroll(scroll)
-                .child(
-                    image
-                        .flex_none()
-                        .w_full()
-                        .min_w(chart.size.width * min_scale),
-                ),
-        )
-        .scrollbar(scroll, ScrollbarAxis::Horizontal)
-        .into_any_element()
 }

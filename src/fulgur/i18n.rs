@@ -47,7 +47,21 @@ pub fn text(en: &'static str) -> &'static str {
         return en;
     }
     match en {
-        "A new version of Fun Editor is available:" => "Fun Editor 새 버전이 있습니다:",
+        "A new version of Fun Editor is available:" => "Fun Editor 새 버전이 있습니다.",
+        "Update" => "업데이트",
+        "Download from GitHub" => "GitHub에서 다운로드",
+        "Update in the App Store" => "App Store에서 업데이트",
+        "Update in the Microsoft Store" => "Microsoft Store에서 업데이트",
+        "Checking for updates…" => "업데이트 확인 중…",
+        "Fun Editor is up to date." => "최신 버전의 Fun Editor를 사용 중입니다.",
+        "Could not check for updates. Try again later." => {
+            "업데이트를 확인할 수 없습니다. 잠시 후 다시 시도하세요."
+        }
+        "Could not open the update link." => "업데이트 링크를 열 수 없습니다.",
+        "Automatically check for updates" => "자동으로 업데이트 확인",
+        "Check GitHub for new releases at startup and once a day. Downloads start only when you click." => {
+            "앱을 시작할 때와 이후 하루에 한 번 GitHub에서 새 버전을 확인합니다. 업데이트를 눌러야 다운로드를 시작합니다."
+        }
         "A save is already in progress." => "저장하는 중입니다.",
         "About Fun Editor" => "Fun Editor 정보",
         "Activate" => "활성화",
@@ -144,7 +158,7 @@ pub fn text(en: &'static str) -> &'static str {
         "File Modified Externally" => "외부에서 변경된 파일",
         "File Monitoring" | "Watch Files" => "파일 변경 감지",
         "Find" => "찾기",
-        "Find & Replace" | "Find and replace" => "찾기 및 바꾸기",
+        "Find & Replace" | "Find and replace" | "Find and Replace" => "찾기 및 바꾸기",
         "Find in file" => "파일에서 찾기",
         "Font" => "글꼴",
         "Font Family" => "글꼴 종류",
@@ -363,6 +377,55 @@ pub fn text(en: &'static str) -> &'static str {
         "You have unsaved changes in this file. Do you want to load the changes from the file?" => {
             "저장하지 않은 변경 사항이 있습니다. 디스크의 내용으로 다시 읽을까요?"
         }
+        "Activate this server" => "이 서버 활성화",
+        "Are you sure you want to test the connection to this server?" => {
+            "이 서버에 연결을 테스트할까요?"
+        }
+        "Convert line endings to CRLF" => "줄 끝을 CRLF로 변환",
+        "Convert line endings to LF" => "줄 끝을 LF로 변환",
+        "Deduplication" => "중복 제거",
+        "Delete Theme" => "테마 삭제",
+        "Device key is stored in the system keychain. Type a new key to replace it." => {
+            "기기 키는 시스템 키체인에 저장됩니다. 바꾸려면 새 키를 입력하세요."
+        }
+        "Device Key" | "Device key" => "기기 키",
+        "Email" => "이메일",
+        "Encryption key fingerprint" => "암호화 키 지문",
+        "File Changed on Disk" => "디스크에서 변경된 파일",
+        "File Changed on Server" => "서버에서 변경된 파일",
+        "File Exists on Server" => "서버에 이미 있는 파일",
+        "Fold All" | "Fold all" => "모두 접기",
+        "Folding" => "코드 접기",
+        "Its file is permanently removed. This cannot be undone." => {
+            "테마 파일을 영구적으로 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+        }
+        "Leave empty to keep the saved key" => "저장된 키를 유지하려면 비워 두세요",
+        "Load from file" => "파일에서 불러오기",
+        "Load from server" => "서버에서 불러오기",
+        "Open config folder" => "설정 폴더 열기",
+        "Other devices show this fingerprint for this device when sharing. If theirs differs, do not trust the new key." => {
+            "공유할 때 다른 기기에 이 기기의 지문이 표시됩니다. 지문이 다르면 새 키를 신뢰하지 마세요."
+        }
+        "Overwrite" => "덮어쓰기",
+        "Portable Mode" => "포터블 모드",
+        "Remove the saved key" => "저장된 키 삭제",
+        "Replace Theme" => "테마 바꾸기",
+        "Replacing it discards its current content, including your edits." => {
+            "기존 파일의 내용과 편집한 내용이 모두 사라집니다."
+        }
+        "Save Replaced Characters?" => "바뀐 문자를 저장할까요?",
+        "Server URL cannot contain a query (?) or a fragment (#)." => {
+            "서버 URL에는 쿼리(?)나 조각(#)을 넣을 수 없습니다."
+        }
+        "Server URL must include a host name." => "서버 URL에 호스트 이름을 넣으세요.",
+        "Server URL must start with http:// or https://." => {
+            "서버 URL은 http:// 또는 https://로 시작해야 합니다."
+        }
+        "Server URL" => "서버 URL",
+        "The configuration folder could not be opened." => "설정 폴더를 열 수 없습니다.",
+        "Toggle Fold" | "Toggle fold" => "접기 전환",
+        "Trust new key" => "새 키 신뢰",
+        "Unfold All" | "Unfold all" => "모두 펼치기",
         _ => en,
     }
 }

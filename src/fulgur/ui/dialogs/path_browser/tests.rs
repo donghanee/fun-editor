@@ -3,11 +3,11 @@ use std::path::MAIN_SEPARATOR;
 use tempfile::tempdir;
 
 #[cfg(feature = "gpui-test-support")]
-use crate::fulgur::ui::{
-    dialogs::file_browser::PARENT_FOLDER_BUTTON_ID, menus::build_default_key_bindings,
-};
+use crate::fulgur::ui::{dialogs::file_browser::PARENT_FOLDER_BUTTON_ID, menus::GoToParentFolder};
 #[cfg(feature = "gpui-test-support")]
-use gpui_kit::component::input::{InputEvent, InputState};
+use crate::test_support::{bind_default_keys, open_test_window, press_action_in};
+#[cfg(feature = "gpui-test-support")]
+use gpui_kit::component::input::{InputEvent, InputState, Undo};
 #[cfg(feature = "gpui-test-support")]
 use gpui_kit::{
     AppContext, Entity, Focusable, Modifiers, TestAppContext, VisualTestContext, WindowOptions,
@@ -32,11 +32,8 @@ fn open_browser_at(
     VisualTestContext,
 ) {
     cx.update(gpui_kit::init);
-    let window = cx.update(|cx| {
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            cx.new(|cx| super::PathBrowser::new(window, cx))
-        })
-        .expect("failed to open test window")
+    let window = open_test_window(cx, WindowOptions::default(), |window, cx| {
+        cx.new(|cx| super::PathBrowser::new(window, cx))
     });
     let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
     let browser = window
@@ -124,12 +121,12 @@ fn test_gpui_alt_up_goes_to_the_parent_folder_and_undo_restores_the_path(cx: &mu
     let start = temp_dir.path().join("al").to_string_lossy().to_string();
     let (browser, input, mut visual_cx) = open_browser_at(cx, &start);
     visual_cx.update(|window, cx| {
-        cx.bind_keys(build_default_key_bindings());
+        bind_default_keys(cx);
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
     });
 
-    visual_cx.simulate_keystrokes("alt-up");
+    press_action_in(&mut visual_cx, &GoToParentFolder);
     wait_for_refresh(&mut visual_cx);
     let (value, entries) = browser_state(&browser, &visual_cx);
     assert_eq!(
@@ -139,7 +136,7 @@ fn test_gpui_alt_up_goes_to_the_parent_folder_and_undo_restores_the_path(cx: &mu
     );
     assert_eq!(entries, ["alpha.txt"]);
 
-    visual_cx.simulate_keystrokes("secondary-z");
+    press_action_in(&mut visual_cx, &Undo);
     let (value, _) = browser_state(&browser, &visual_cx);
     assert_eq!(value, start, "undo must restore the previous path");
 }
@@ -157,11 +154,8 @@ fn test_gpui_input_change_updates_entries_list(cx: &mut TestAppContext) {
     std::fs::write(temp_dir.path().join("beta.txt"), "beta")
         .expect("failed to create beta.txt fixture");
 
-    let window = cx.update(|cx| {
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            cx.new(|cx| super::PathBrowser::new(window, cx))
-        })
-        .expect("failed to open test window")
+    let window = open_test_window(cx, WindowOptions::default(), |window, cx| {
+        cx.new(|cx| super::PathBrowser::new(window, cx))
     });
     let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
     let browser = window
@@ -228,11 +222,8 @@ fn test_gpui_input_change_to_invalid_path_clears_entries(cx: &mut TestAppContext
     std::fs::write(temp_dir.path().join("alpha.txt"), "alpha")
         .expect("failed to create alpha.txt fixture");
 
-    let window = cx.update(|cx| {
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            cx.new(|cx| super::PathBrowser::new(window, cx))
-        })
-        .expect("failed to open test window")
+    let window = open_test_window(cx, WindowOptions::default(), |window, cx| {
+        cx.new(|cx| super::PathBrowser::new(window, cx))
     });
     let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
     let browser = window

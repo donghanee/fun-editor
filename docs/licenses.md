@@ -1,13 +1,13 @@
 # Source and binary notices
 
-Fun Editor modifies [Fulgur v0.15.0](https://github.com/fulgur-app/Fulgur/tree/50910d90d9d023749b3ce5123ad1834139c34c6e). The original Apache-2.0 text remains in [LICENCE](../LICENCE). [NOTICE](../NOTICE) identifies the original authors and changes. For every modified upstream file, keep the original attribution and mark the change. Document replacement artwork in NOTICE. See [branding](../BRANDING.md) before distributing a fork.
+Fun Editor modifies [Fulgur v1.0.0](https://github.com/fulgur-app/Fulgur/tree/052bf5cfbffe1258d18cfe7f1f5eae4ea1ff5edd). The original Apache-2.0 text remains in [LICENCE](../LICENCE). [NOTICE](../NOTICE) identifies the original authors and changes. For every modified upstream file, keep the original attribution and mark the change. Document replacement artwork in NOTICE. See [branding](../BRANDING.md) before distributing a fork.
 
 ## Verify a checkout
 
 Use Python 3.11 or later and Git. If the checkout lacks the upstream commit, fetch just that revision. The check itself runs locally.
 
 ```sh
-git fetch --no-tags --depth=1 https://github.com/fulgur-app/Fulgur.git 50910d90d9d023749b3ce5123ad1834139c34c6e
+git fetch --no-tags --depth=1 https://github.com/fulgur-app/Fulgur.git 052bf5cfbffe1258d18cfe7f1f5eae4ea1ff5edd
 python3 scripts/check-notices.py
 cargo deny --locked check advisories licenses
 ```

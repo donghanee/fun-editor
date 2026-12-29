@@ -162,7 +162,7 @@ impl Fulgur {
         };
         let file = match &editor.location {
             TabLocation::Local(path) => path.clone(),
-            TabLocation::Remote(spec) if !editor.awaiting_remote_content => {
+            TabLocation::Remote(spec) if !editor.awaiting_content => {
                 PathBuf::from(format_remote_url(spec))
             }
             _ => return,
@@ -339,7 +339,11 @@ mod interaction_tests {
                 app.settings.get_recent_files(),
                 Vec::<std::path::PathBuf>::new()
             );
-            assert!(app.build_window_state(cx, w).tabs.is_empty());
+            assert!(
+                app.build_window_state(cx, w, crate::fulgur::state::SnapshotKind::Background)
+                    .tabs
+                    .is_empty()
+            );
             tab.id
         });
         click(&mut view, second, 2);
@@ -351,7 +355,12 @@ mod interaction_tests {
                 app.settings.get_recent_files(),
                 std::slice::from_ref(&b_path)
             );
-            assert_eq!(app.build_window_state(cx, w).tabs.len(), 1);
+            assert_eq!(
+                app.build_window_state(cx, w, crate::fulgur::state::SnapshotKind::Background)
+                    .tabs
+                    .len(),
+                1
+            );
         });
         click(&mut view, first, 1);
         view.update(|window, cx| {
@@ -379,7 +388,12 @@ mod interaction_tests {
                 app.settings.get_recent_files(),
                 std::slice::from_ref(&b_path)
             );
-            assert_eq!(app.build_window_state(cx, w).tabs.len(), 2);
+            assert_eq!(
+                app.build_window_state(cx, w, crate::fulgur::state::SnapshotKind::Background)
+                    .tabs
+                    .len(),
+                2
+            );
         });
         click(&mut view, third, 1);
         view.simulate_keystrokes("enter");

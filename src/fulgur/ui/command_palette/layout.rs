@@ -3,6 +3,7 @@
 //! grouped command list derived from it.
 
 use super::commands::{PaletteCommand, PaletteGroup};
+use crate::fulgur::files::line_ending::LineEnding;
 
 /// A snapshot of the window state that decides which commands the palette offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +30,11 @@ pub struct PaletteContext {
     pub has_remote_history: bool,
     /// Whether synchronization is on and at least one profile is active.
     pub has_active_sync_profile: bool,
+    /// The deepest fold nesting level of the active editor, `0` when nothing can be folded.
+    pub fold_depth: usize,
+    /// The active editor tab's line-ending style, `None` when there is no editor
+    /// tab or it refuses edits.
+    pub convertible_line_ending: Option<LineEnding>,
 }
 
 /// Build the palette layout for a window state: the groups that have at least one
@@ -55,7 +61,8 @@ pub fn build_palette_layout(context: &PaletteContext) -> Vec<(PaletteGroup, Vec<
 #[cfg(test)]
 mod tests {
     use super::{PaletteContext, build_palette_layout};
-    use crate::fulgur::Fulgur;
+    use crate::fulgur::editor_tab::MAX_FOLD_LEVEL;
+    use crate::fulgur::files::line_ending::LineEnding;
     use crate::fulgur::ui::command_palette::commands::{PaletteCommand, PaletteGroup};
     use crate::fulgur::ui::menus::{KEY_CONTEXT_FULGUR, KEY_CONTEXT_INPUT};
     use core::prelude::v1::test;
@@ -75,6 +82,8 @@ mod tests {
             has_recent_files: true,
             has_remote_history: true,
             has_active_sync_profile: true,
+            fold_depth: MAX_FOLD_LEVEL,
+            convertible_line_ending: Some(LineEnding::Mixed),
         }
     }
 
@@ -109,27 +118,12 @@ mod tests {
         }
     }
 
-    /// Check whether a command is compiled out of this distribution rather than hidden by
-    /// window state.
-    ///
-    /// ### Arguments
-    /// - `command`: The command to check
-    ///
-    /// ### Returns
-    /// - `bool`: `true` when no window state can make the command available in this build
-    fn excluded_by_distribution(command: PaletteCommand) -> bool {
-        command == PaletteCommand::CheckForUpdates && !Fulgur::direct_updates_enabled()
-    }
-
     #[test]
     fn a_permissive_context_offers_the_whole_catalogue() {
         let layout = build_palette_layout(&permissive_context());
         let offered: HashSet<PaletteCommand> = flattened(&layout).into_iter().collect();
 
-        let expected: HashSet<PaletteCommand> = PaletteCommand::ALL
-            .into_iter()
-            .filter(|command| !excluded_by_distribution(*command))
-            .collect();
+        let expected: HashSet<PaletteCommand> = PaletteCommand::ALL.into_iter().collect();
         for command in &expected {
             assert!(
                 offered.contains(command),
@@ -140,15 +134,9 @@ mod tests {
     }
 
     #[test]
-    fn check_for_updates_follows_the_distribution() {
-        let enabled = !cfg!(all(target_os = "macos", feature = "mac-app-store"));
-        assert_eq!(Fulgur::direct_updates_enabled(), enabled);
+    fn all_distributions_offer_an_update_check() {
         for context in [PaletteContext::default(), permissive_context()] {
-            assert_eq!(
-                PaletteCommand::CheckForUpdates.is_available(&context),
-                enabled,
-                "only Mac App Store builds may hide the direct-download update"
-            );
+            assert!(PaletteCommand::CheckForUpdates.is_available(&context));
         }
     }
 
@@ -192,14 +180,36 @@ mod tests {
             PaletteCommand::SelectTheme,
             PaletteCommand::GetMoreThemes,
             PaletteCommand::ViewLog,
+            PaletteCommand::OpenConfigFolder,
             PaletteCommand::OpenSettings,
             PaletteCommand::CheckForUpdates,
             PaletteCommand::About,
         ]
         .into_iter()
-        .filter(|command| !excluded_by_distribution(*command))
         .collect();
         assert_eq!(offered, expected);
+    }
+
+    #[test]
+    fn line_ending_conversions_offer_only_a_different_style() {
+        let offered_for = |line_ending: Option<LineEnding>| -> HashSet<PaletteCommand> {
+            let context = PaletteContext {
+                convertible_line_ending: line_ending,
+                ..permissive_context()
+            };
+            flattened(&build_palette_layout(&context))
+                .into_iter()
+                .collect()
+        };
+        let to_lf = PaletteCommand::ConvertLineEndingsToLf;
+        let to_crlf = PaletteCommand::ConvertLineEndingsToCrlf;
+
+        let lf = offered_for(Some(LineEnding::Lf));
+        assert!(!lf.contains(&to_lf) && lf.contains(&to_crlf));
+        let crlf = offered_for(Some(LineEnding::Crlf));
+        assert!(crlf.contains(&to_lf) && !crlf.contains(&to_crlf));
+        let locked = offered_for(None);
+        assert!(!locked.contains(&to_lf) && !locked.contains(&to_crlf));
     }
 
     #[test]
@@ -265,6 +275,47 @@ mod tests {
             assert!(command.is_available(&permissive_context()));
             assert_eq!(command.group(), PaletteGroup::Edit);
         }
+    }
+
+    #[test]
+    fn the_catalogue_offers_one_fold_level_command_per_level() {
+        let levels: Vec<usize> = PaletteCommand::ALL
+            .into_iter()
+            .filter_map(|command| match command {
+                PaletteCommand::FoldAtLevel(level) => Some(level),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(levels, (1..=MAX_FOLD_LEVEL).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_fold_commands_need_something_to_fold() {
+        let flat_buffer = PaletteContext {
+            fold_depth: 0,
+            ..permissive_context()
+        };
+        for command in [
+            PaletteCommand::ToggleFold,
+            PaletteCommand::FoldAll,
+            PaletteCommand::UnfoldAll,
+            PaletteCommand::FoldAtLevel(1),
+        ] {
+            assert!(!command.is_available(&flat_buffer), "{command:?}");
+            assert_eq!(command.group(), PaletteGroup::Edit);
+        }
+    }
+
+    #[test]
+    fn the_fold_level_commands_stop_at_the_buffer_depth() {
+        let two_levels = PaletteContext {
+            fold_depth: 2,
+            ..permissive_context()
+        };
+        assert!(PaletteCommand::FoldAtLevel(1).is_available(&two_levels));
+        assert!(PaletteCommand::FoldAtLevel(2).is_available(&two_levels));
+        assert!(!PaletteCommand::FoldAtLevel(3).is_available(&two_levels));
+        assert!(PaletteCommand::FoldAll.is_available(&two_levels));
     }
 
     #[test]

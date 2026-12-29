@@ -436,7 +436,7 @@ impl Fulgur {
                 let TabLocation::Remote(spec) = &editor.location else {
                     return None;
                 };
-                if editor.modified || editor.awaiting_remote_content || !same_host(host, spec) {
+                if editor.modified || editor.awaiting_content || !same_host(host, spec) {
                     return None;
                 }
                 let path = Path::new(&spec.path);

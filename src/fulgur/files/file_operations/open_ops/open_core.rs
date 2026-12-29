@@ -1,25 +1,46 @@
-// Modified for Funiz Editor. Original Fulgur license and notices apply.
-use super::super::{DecodedContents, binary_file_notice, decode_text_file};
+// Modified for Fun Editor. Original Fulgur license and notices apply.
+use super::super::{DecodedContents, binary_file_notice, decode_text_file, large_file_notice};
 use super::{notice_file_name, read_failure_notice};
 use crate::fulgur::{
     Fulgur,
     editor_tab::{EditorTab, FromFileParams},
     explorer::{OpenMode, OpenRequest},
-    state::file_modified_system_time,
 };
 use gpui_kit::component::{WindowExt, notification::NotificationType};
 use gpui_kit::{AsyncWindowContext, Context, SharedString, WeakEntity, Window};
 use std::path::Path;
-use std::time::SystemTime;
 
 /// Result of reading and classifying a file on the background executor.
-enum FileReadOutcome {
-    /// A text file, with its modification time read just before its contents.
-    Decoded {
-        decoded: DecodedContents,
-        disk_modified: Option<SystemTime>,
-    },
-    Unsupported,
+pub(super) enum FileReadOutcome {
+    /// A text file.
+    Decoded(DecodedContents),
+    Binary,
+    Failed(std::io::Error),
+}
+
+/// Read a local file and decode it as text. Blocking: run it on the background executor.
+///
+/// ### Arguments
+/// - `path`: The file to read
+///
+/// ### Returns
+/// - `(FileReadOutcome, Option<Metadata>)`: The classified contents, and the
+///   file's metadata taken just before the read (`None` when it cannot be read)
+pub(super) fn read_and_classify_file(path: &Path) -> (FileReadOutcome, Option<std::fs::Metadata>) {
+    // Taken before the read so a write racing it reads as a later change.
+    let disk_metadata = std::fs::metadata(path).ok();
+    let outcome = match std::fs::File::open(path).and_then(super::super::read_document) {
+        Ok(bytes) => {
+            log::debug!(
+                "Successfully read file: {} ({} bytes)",
+                path.display(),
+                bytes.len()
+            );
+            decode_text_file(bytes).map_or(FileReadOutcome::Binary, FileReadOutcome::Decoded)
+        }
+        Err(e) => FileReadOutcome::Failed(e),
+    };
+    (outcome, disk_metadata)
 }
 
 impl Fulgur {
@@ -101,9 +122,7 @@ impl Fulgur {
                     window.push_notification(
                         (
                             NotificationType::Info,
-                            SharedString::from(format!(
-                                "Opening large file '{file_name}', this may take a moment..."
-                            )),
+                            SharedString::from(large_file_notice(&file_name)),
                         ),
                         cx,
                     );
@@ -112,21 +131,25 @@ impl Fulgur {
         }
         let read_path = canonical_path.clone();
         let from_explorer = request.is_explorer();
-        let outcome = window
+        let (outcome, disk_metadata) = window
             .background_executor()
-            .spawn(async move { read_for_open(&read_path, from_explorer) })
+            .spawn(async move {
+                if !from_explorer {
+                    return read_and_classify_file(&read_path);
+                }
+                let metadata = std::fs::metadata(&read_path).ok();
+                let result = read_for_open(&read_path).unwrap_or_else(FileReadOutcome::Failed);
+                (result, metadata)
+            })
             .await;
         let mode = request.finish()?;
         let path = canonical_path.as_path();
         window
             .update(|window, cx| {
                 _ = view.update(cx, |this, cx| {
-                    let (decoded, disk_modified) = match outcome {
-                        Ok(FileReadOutcome::Decoded {
-                            decoded,
-                            disk_modified,
-                        }) => (decoded, disk_modified),
-                        Ok(FileReadOutcome::Unsupported) => {
+                    let decoded = match outcome {
+                        FileReadOutcome::Decoded(decoded) => decoded,
+                        FileReadOutcome::Binary => {
                             match mode {
                                 OpenMode::Preview => {}
                                 OpenMode::Keep | OpenMode::Background => {
@@ -138,16 +161,17 @@ impl Fulgur {
                                 OpenMode::Regular | OpenMode::Recent => window.push_notification(
                                     (
                                         NotificationType::Warning,
-                                        SharedString::from(binary_file_notice(&notice_file_name(
-                                            path,
-                                        ))),
+                                        SharedString::from(binary_file_notice(
+                                            "open",
+                                            &notice_file_name(path),
+                                        )),
                                     ),
                                     cx,
                                 ),
                             }
                             return;
                         }
-                        Err(error) => {
+                        FileReadOutcome::Failed(error) => {
                             window.push_notification(
                                 (
                                     NotificationType::Error,
@@ -158,8 +182,13 @@ impl Fulgur {
                             return;
                         }
                     };
-                    if let Some(index) = this.find_tab_by_path(&canonical_path, cx) {
-                        this.focus_open_editor(index, mode, window, cx);
+                    if this.redirect_open_to_existing_tab(
+                        path,
+                        read_only,
+                        || Some(mode),
+                        window,
+                        cx,
+                    ) {
                         return;
                     }
                     let new_tab_id = this.allocate_tab_id();
@@ -169,8 +198,11 @@ impl Fulgur {
                             path: path.to_path_buf(),
                             contents: decoded.content,
                             encoding: decoded.encoding,
+                            line_ending: decoded.line_ending,
                             is_modified: false,
-                            file_last_modified: disk_modified,
+                            file_last_modified: disk_metadata
+                                .as_ref()
+                                .and_then(|metadata| metadata.modified().ok()),
                         },
                         window,
                         cx,
@@ -183,6 +215,9 @@ impl Fulgur {
                     let editor_tab_index = this.place_open_editor_tab(editor_tab, mode, window, cx);
                     this.maybe_open_markdown_preview_for_editor(editor_tab_index, cx);
                     this.watch_file(path);
+                    if let Some(disk_metadata) = &disk_metadata {
+                        this.record_known_disk_state(path, disk_metadata, window, cx);
+                    }
                     if crate::fulgur::ui::log_view::opens_as_log_by_default(path)
                         && let Some(tab_id) =
                             this.tabs.get(editor_tab_index).map(|tab| tab.read(cx).id())
@@ -203,12 +238,11 @@ impl Fulgur {
 
 /// Inspect the header before reading an entire Explorer file. This also allows
 /// the default app to handle local files above the editor's memory limit.
-fn read_for_open(path: &Path, from_explorer: bool) -> std::io::Result<FileReadOutcome> {
+fn read_for_open(path: &Path) -> std::io::Result<FileReadOutcome> {
     use super::super::encoding::{BINARY_SNIFF_LEN, MAX_DOCUMENT_BYTES, looks_binary};
     use std::io::{BufRead, BufReader, Seek};
 
-    let disk_modified = file_modified_system_time(path);
-    if from_explorer {
+    {
         let meta = std::fs::metadata(path)?;
         if meta.is_dir() {
             return Err(std::io::Error::other(crate::fulgur::i18n::tr(
@@ -223,24 +257,17 @@ fn read_for_open(path: &Path, from_explorer: bool) -> std::io::Result<FileReadOu
             )));
         }
         if meta.len() > MAX_DOCUMENT_BYTES {
-            return Ok(FileReadOutcome::Unsupported);
+            return Ok(FileReadOutcome::Binary);
         }
     }
     let mut file = std::fs::File::open(path)?;
-    if from_explorer {
+    {
         let mut reader = BufReader::with_capacity(BINARY_SNIFF_LEN, &mut file);
         if looks_binary(reader.fill_buf()?) {
-            return Ok(FileReadOutcome::Unsupported);
+            return Ok(FileReadOutcome::Binary);
         }
         reader.rewind()?;
     }
     let bytes = super::super::read_document(file)?;
-    Ok(
-        decode_text_file(bytes).map_or(FileReadOutcome::Unsupported, |decoded| {
-            FileReadOutcome::Decoded {
-                decoded,
-                disk_modified,
-            }
-        }),
-    )
+    Ok(decode_text_file(bytes).map_or(FileReadOutcome::Binary, FileReadOutcome::Decoded))
 }

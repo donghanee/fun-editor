@@ -83,6 +83,7 @@ fn test_state_concurrent_writes_no_corruption() {
                         share: None,
                         encoding: None,
                         lossy_decode: false,
+                        line_ending: None,
                     }],
                     active_tab_index: Some(0),
                     window_bounds: SerializedWindowBounds::default(),
@@ -206,6 +207,7 @@ fn test_state_concurrent_writes_large_data() {
                             share: None,
                             encoding: None,
                             lossy_decode: false,
+                            line_ending: None,
                         });
                     }
 

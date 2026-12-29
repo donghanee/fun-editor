@@ -2,15 +2,20 @@
 mod browse;
 mod delete;
 mod paths;
+mod version;
 mod write;
 
 pub(crate) use browse::list_remote_parent_directory;
 pub use browse::{
-    RemoteDirectoryEntry, RemotePathKind, classify_remote_path, closest_existing_remote_directory,
-    list_remote_directory, read_remote_file,
+    MAX_REMOTE_FILE_BYTES, RemoteDirectoryEntry, RemotePathKind, classify_remote_path,
+    closest_existing_remote_directory, list_remote_directory, not_regular_file_error,
+    read_remote_file, read_versioned_file,
 };
 pub use delete::delete_remote_folder;
 pub use paths::{parent_remote_path, resolve_home_relative_path};
+pub use version::{
+    RemoteBaseline, RemoteConflict, RemoteFileVersion, RemoteWriteGuard, RemoteWriteOutcome,
+};
 pub(crate) use write::replace_remote_file;
 pub use write::{content_version, write_remote_file};
 

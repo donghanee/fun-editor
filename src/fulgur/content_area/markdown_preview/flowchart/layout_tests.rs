@@ -93,6 +93,18 @@ fn dense_diagrams_keep_reading_size_and_scroll_sideways(cx: &mut TestAppContext)
         "{readable:?} from {intrinsic:?}"
     );
 
+    // The reading-size floor belongs to the 100% layout, so document zoom
+    // must scale it too, even when the diagram already overflows.
+    click(&mut view, "document-zoom-in");
+    let enlarged = bounds(&mut view, "markdown-flowchart-image");
+    assert!((enlarged.size.width - readable.size.width * 1.1).abs() <= px(1.));
+    assert!((enlarged.size.height - readable.size.height * 1.1).abs() <= px(1.));
+    click(&mut view, "document-zoom-reset");
+    assert_eq!(
+        bounds(&mut view, "markdown-flowchart-image").size,
+        readable.size
+    );
+
     // A sideways swipe scrolls the diagram; a vertical one leaves it for the page.
     let wide = sequence(9);
     show(&mut view, &wide, Mode::Split, 500.);

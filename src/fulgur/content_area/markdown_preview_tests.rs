@@ -5,7 +5,7 @@ use crate::fulgur::editor_tab::replace_editor_text;
 use crate::fulgur::languages::supported_languages::SupportedLanguage;
 use crate::fulgur::settings::MarkdownPreviewMode;
 use crate::fulgur::shared_state::SharedAppState;
-use crate::test_support::{open_rendered_window, setup_test_globals_with};
+use crate::test_support::{open_rendered_window, open_test_window_with, setup_test_globals_with};
 use core::prelude::v1::test;
 use gpui_kit::base::text::TextView;
 use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextViewState};
@@ -130,6 +130,59 @@ fn preview_panel_requires_remote_image_permission(cx: &mut TestAppContext) {
     check_remote_image_permission(&MarkdownPreviewMode::Panel, cx);
 }
 
+/// Verify that select-all in the real preview copies the Markdown source.
+///
+/// ### Arguments
+/// - `mode`: The preview presentation to exercise.
+/// - `cx`: The test application context.
+fn check_select_all_copies_the_source(mode: &MarkdownPreviewMode, cx: &mut TestAppContext) {
+    setup_test_globals_with(cx, |settings| {
+        settings.editor_settings.markdown_settings.preview_mode = mode.clone();
+    });
+    let (fulgur, _, mut visual_cx) = open_rendered_window(cx);
+    let source = "# Title\n\nSome **bold** and `code` text.\n";
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| {
+            this.update_active_editor_tab(cx, |editor, cx| {
+                editor.language = SupportedLanguage::Markdown;
+                editor.show_markdown_preview = true;
+                editor.content.update(cx, |content, cx| {
+                    replace_editor_text(content, source, window, cx);
+                });
+            });
+            if *mode == MarkdownPreviewMode::DedicatedTab {
+                this.open_markdown_preview_tab(window, cx);
+            }
+            cx.notify();
+        });
+    });
+    visual_cx.run_until_parked();
+
+    let state = visual_cx.update(|_window, cx| {
+        fulgur
+            .read(cx)
+            .active_markdown_preview_state(cx)
+            .expect("expected a visible preview")
+    });
+    let copied = visual_cx.update(|_window, cx| {
+        state.update(cx, |state, cx| {
+            state.select_all(cx);
+            state.selected_text()
+        })
+    });
+    assert_eq!(copied, source, "copy flattened the Markdown");
+}
+
+#[gpui_kit::test]
+fn preview_tab_select_all_copies_the_source(cx: &mut TestAppContext) {
+    check_select_all_copies_the_source(&MarkdownPreviewMode::DedicatedTab, cx);
+}
+
+#[gpui_kit::test]
+fn preview_panel_select_all_copies_the_source(cx: &mut TestAppContext) {
+    check_select_all_copies_the_source(&MarkdownPreviewMode::Panel, cx);
+}
+
 /// A window root holding nothing but the preview under test.
 struct PreviewView {
     state: Entity<TextViewState>,
@@ -161,22 +214,17 @@ impl Render for PreviewView {
 /// - `String`: The text the renderer produced for the parsed document
 fn render_preview(source: &str, frontmatter: bool, cx: &mut TestAppContext) -> String {
     cx.update(gpui_kit::init);
-    let state_slot: std::cell::RefCell<Option<Entity<TextViewState>>> =
-        std::cell::RefCell::new(None);
-    let window = cx
-        .update(|cx| {
-            cx.open_window(WindowOptions::default(), |_window, cx| {
-                let state = cx.new(|cx| TextViewState::markdown(source, cx));
-                *state_slot.borrow_mut() = Some(state.clone());
-                cx.new(|_| PreviewView { state, frontmatter })
-            })
-        })
-        .expect("failed to open the preview test window");
+    let source = source.to_string();
+    let (window, state) = open_test_window_with(cx, WindowOptions::default(), move |_, cx| {
+        let state = cx.new(|cx| TextViewState::markdown(&source, cx));
+        let view = cx.new(|_| PreviewView {
+            state: state.clone(),
+            frontmatter,
+        });
+        (view, state)
+    });
     let visual_cx = VisualTestContext::from_window(window.into(), cx);
     visual_cx.run_until_parked();
-    let state = state_slot
-        .into_inner()
-        .expect("failed to capture the preview state");
     state.update(cx, |state, cx| {
         state.select_all(cx);
     });

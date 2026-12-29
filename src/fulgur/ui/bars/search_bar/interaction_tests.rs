@@ -1,12 +1,15 @@
 //! Headless interaction tests for the search and replace bar.
 
 use super::SearchBar;
-use crate::fulgur::ui::menus::build_default_key_bindings;
+use super::per_tab_tests::painted_matches;
+use crate::fulgur::ui::components_utils::SEARCH_BAR_HEIGHT;
+use crate::fulgur::ui::menus::{SearchNext, SearchPrevious};
 use crate::fulgur::ui::motion::SURFACE_DURATION;
-use crate::test_support::open_fulgur_with_root;
-use gpui_kit::component::input::EditorState;
+use crate::test_support::{bind_default_keys, open_fulgur_with_root, press_action_in};
+use gpui_kit::component::input::{EditorState, Paste};
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{Entity, Focusable, TestAppContext, VisualTestContext};
+use gpui_kit::{ClipboardItem, Entity, Focusable, TestAppContext, VisualTestContext, point, px};
+use std::ops::Range;
 
 /// Open a window with the search bar visible over an editor holding `content`.
 ///
@@ -33,7 +36,11 @@ fn setup_visible_search(
             editor.set_value(content, window, cx);
         });
         fulgur.update(cx, |this, cx| this.find_in_file(window, cx));
-        (fulgur.read(cx).search_bar.clone(), editor)
+        let search_bar = fulgur
+            .read(cx)
+            .active_search_bar(cx)
+            .expect("Find must create the active tab's bar");
+        (search_bar, editor)
     });
     visual_cx.run_until_parked();
     (search_bar, editor, visual_cx)
@@ -402,7 +409,7 @@ fn test_find_next_and_previous_shortcuts_step_through_matches_from_the_editor(
     cx: &mut TestAppContext,
 ) {
     let (search_bar, editor, mut visual_cx) = setup_visible_search(cx, "foo bar foo baz foo");
-    visual_cx.update(|_window, cx| cx.bind_keys(build_default_key_bindings()));
+    visual_cx.update(|_window, cx| bind_default_keys(cx));
     type_query(&mut visual_cx, "foo");
     let first = current_match(&search_bar, &mut visual_cx).expect("expected a current match");
     visual_cx.update(|window, cx| {
@@ -411,13 +418,7 @@ fn test_find_next_and_previous_shortcuts_step_through_matches_from_the_editor(
     });
     visual_cx.run_until_parked();
 
-    #[cfg(target_os = "macos")]
-    let (next, previous) = ("cmd-g", "cmd-shift-g");
-    #[cfg(not(target_os = "macos"))]
-    let (next, previous) = ("f3", "shift-f3");
-
-    visual_cx.simulate_keystrokes(next);
-    visual_cx.run_until_parked();
+    press_action_in(&mut visual_cx, &SearchNext);
     assert_eq!(
         current_match(&search_bar, &mut visual_cx),
         Some((first + 1) % 3),
@@ -428,8 +429,7 @@ fn test_find_next_and_previous_shortcuts_step_through_matches_from_the_editor(
         "stepping from the editor must leave focus in the editor"
     );
 
-    visual_cx.simulate_keystrokes(previous);
-    visual_cx.run_until_parked();
+    press_action_in(&mut visual_cx, &SearchPrevious);
     assert_eq!(
         current_match(&search_bar, &mut visual_cx),
         Some(first),
@@ -477,7 +477,7 @@ fn test_reopening_with_a_remembered_query_keeps_focus_in_the_search_input(cx: &m
     visual_cx.run_until_parked();
 
     visual_cx.update(|window, cx| {
-        search_bar.update(cx, |bar, cx| bar.toggle(Some(editor.clone()), window, cx));
+        search_bar.update(cx, |bar, cx| bar.toggle(window, cx));
     });
     visual_cx.run_until_parked();
     assert!(
@@ -701,7 +701,7 @@ fn test_each_query_keystroke_restarts_the_large_buffer_debounce(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn test_clearing_the_query_on_a_large_buffer_takes_effect_immediately(cx: &mut TestAppContext) {
-    let (search_bar, editor, mut visual_cx) =
+    let (search_bar, _editor, mut visual_cx) =
         setup_visible_search(cx, &large_buffer_ending_in_foo());
     type_query(&mut visual_cx, "foo");
     run_pending_rescan(&mut visual_cx);
@@ -722,7 +722,10 @@ fn test_clearing_the_query_on_a_large_buffer_takes_effect_immediately(cx: &mut T
     );
     let painted = visual_cx.update(|_window, cx| {
         let bar = search_bar.read(cx);
-        let decorations = &bar.match_decorations[&editor.entity_id()];
+        let decorations = bar
+            .match_decorations
+            .as_ref()
+            .expect("expected painted decorations");
         decorations.all.get_ranges(cx).len() + decorations.current.get_ranges(cx).len()
     });
     assert_eq!(painted, 0, "the stale highlights must go with the query");
@@ -788,4 +791,310 @@ fn test_stepping_flushes_a_pending_large_buffer_rescan(cx: &mut TestAppContext) 
     );
     let current = current_match(&search_bar, &mut visual_cx).expect("expected a current match");
     assert_eq!(editor_cursor(&editor, &mut visual_cx), starts[current]);
+}
+
+/// Append text at the end of the editor the way a log tail poll does.
+///
+/// ### Arguments
+/// - `editor`: The editor content under test
+/// - `text`: The text to append
+/// - `visual_cx`: The visual test context driving the window
+fn append_like_a_log_tail(
+    editor: &Entity<EditorState>,
+    text: &str,
+    visual_cx: &mut VisualTestContext,
+) {
+    visual_cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            let end = editor.text().len();
+            editor.set_selected_range(end..end, cx);
+            editor.insert(text.to_string(), window, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+}
+
+/// Read the matches and highlights the bar holds, then those a full rescan computes.
+///
+/// ### Arguments
+/// - `search_bar`: The search bar under test
+/// - `visual_cx`: The visual test context driving the window
+///
+/// ### Returns
+/// - `(Vec<Range<usize>>, Vec<Range<usize>>)`: The held match ranges, then the full rescan's
+/// - `(Vec<Range<usize>>, Vec<Range<usize>>)`: The painted ranges, then the full rescan's
+#[allow(clippy::type_complexity)]
+fn held_and_rescanned(
+    search_bar: &Entity<SearchBar>,
+    visual_cx: &mut VisualTestContext,
+) -> (
+    (Vec<Range<usize>>, Vec<Range<usize>>),
+    (Vec<Range<usize>>, Vec<Range<usize>>),
+) {
+    let match_ranges = |visual_cx: &mut VisualTestContext| {
+        visual_cx.update(|_window, cx| {
+            search_bar
+                .read(cx)
+                .search_matches
+                .iter()
+                .map(|search_match| search_match.start..search_match.end)
+                .collect::<Vec<_>>()
+        })
+    };
+    let held = match_ranges(visual_cx);
+    let painted = painted_matches(search_bar, visual_cx);
+    visual_cx.update(|_window, cx| search_bar.update(cx, SearchBar::rescan_matches));
+    let rescanned = match_ranges(visual_cx);
+    let repainted = painted_matches(search_bar, visual_cx);
+    ((held, rescanned), (painted, repainted))
+}
+
+#[gpui_kit::test]
+fn test_a_large_buffer_append_is_scanned_at_once_without_a_full_rescan(cx: &mut TestAppContext) {
+    let content = large_buffer_ending_in_foo();
+    let (search_bar, editor, mut visual_cx) = setup_visible_search(cx, &content);
+    type_query(&mut visual_cx, "foo");
+    run_pending_rescan(&mut visual_cx);
+    assert_eq!(
+        match_starts(&search_bar, &mut visual_cx),
+        vec![content.len() - 3]
+    );
+
+    append_like_a_log_tail(&editor, "\nfoo bar\nfoo\n", &mut visual_cx);
+
+    let pending = visual_cx.update(|_window, cx| search_bar.read(cx).pending_rescan.is_some());
+    assert!(
+        !pending,
+        "an append must not wait for a whole-buffer rescan"
+    );
+    assert_eq!(
+        match_starts(&search_bar, &mut visual_cx),
+        vec![content.len() - 3, content.len() + 1, content.len() + 9],
+        "the existing match must be kept and the appended ones added at once"
+    );
+    let ((held, rescanned), (painted, repainted)) = held_and_rescanned(&search_bar, &mut visual_cx);
+    assert_eq!(held, rescanned);
+    assert_eq!(painted, repainted, "every appended match must be painted");
+}
+
+#[gpui_kit::test]
+fn test_appends_match_a_full_rescan_across_the_old_end(cx: &mut TestAppContext) {
+    let (search_bar, editor, mut visual_cx) = setup_visible_search(cx, "foo xfo");
+    type_query(&mut visual_cx, "foo");
+    visual_cx.update(|_window, cx| {
+        search_bar.update(cx, |bar, cx| {
+            bar.match_whole_word = true;
+            bar.rescan_matches(cx);
+        });
+    });
+
+    for appended in ["o foo", "bar", " FO", "\u{130}O foo", "\n"] {
+        append_like_a_log_tail(&editor, appended, &mut visual_cx);
+        let ((held, rescanned), (painted, repainted)) =
+            held_and_rescanned(&search_bar, &mut visual_cx);
+        assert_eq!(
+            held, rescanned,
+            "appending {appended:?} must match a full rescan"
+        );
+        assert_eq!(
+            painted, repainted,
+            "appending {appended:?} must repaint like a full rescan"
+        );
+    }
+    let final_text = visual_cx.update(|_window, cx| editor.read(cx).value().to_string());
+    assert_eq!(final_text, "foo xfoo foobar FO\u{130}O foo\n");
+    assert_eq!(
+        match_starts(&search_bar, &mut visual_cx),
+        vec![0, final_text.len() - 4],
+        "a match losing its word end to an append must be dropped"
+    );
+}
+
+/// Click a field of the bar and paste text into it.
+///
+/// ### Arguments
+/// - `visual_cx`: The visual test context driving the window
+/// - `field`: The element id of the field
+/// - `text`: The clipboard text to paste
+fn paste_into(visual_cx: &mut VisualTestContext, field: &'static str, text: &str) {
+    visual_cx.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        window.render_frame(cx);
+        window.click(field, cx);
+    });
+    visual_cx.run_until_parked();
+    press_action_in(visual_cx, &Paste);
+}
+
+/// Read the replace input's current text.
+///
+/// ### Arguments
+/// - `search_bar`: The search bar under test
+/// - `visual_cx`: The visual test context driving the window
+///
+/// ### Returns
+/// - `String`: The replacement held by the replace input
+fn replacement(search_bar: &Entity<SearchBar>, visual_cx: &mut VisualTestContext) -> String {
+    visual_cx.update(|_window, cx| {
+        search_bar
+            .read(cx)
+            .replace_input
+            .read(cx)
+            .value()
+            .to_string()
+    })
+}
+
+#[gpui_kit::test]
+fn test_pasted_tabs_are_searched_and_replaced(cx: &mut TestAppContext) {
+    let (search_bar, editor, mut visual_cx) = setup_visible_search(cx, "a\tb ab a\tb");
+
+    paste_into(&mut visual_cx, "search-input", "a\tb");
+    assert_eq!(search_query(&search_bar, &mut visual_cx), "a\tb");
+    assert_eq!(match_count(&search_bar, &mut visual_cx), 2);
+
+    paste_into(&mut visual_cx, "replace-input", "\t\t");
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("replace-all-button", cx);
+    });
+    visual_cx.run_until_parked();
+    assert_eq!(
+        visual_cx.update(|_window, cx| editor.read(cx).value().to_string()),
+        "\t\t ab \t\t"
+    );
+}
+
+#[gpui_kit::test]
+fn test_pasted_line_breaks_are_dropped_from_both_fields(cx: &mut TestAppContext) {
+    let (search_bar, _editor, mut visual_cx) = setup_visible_search(cx, "foobar");
+
+    paste_into(&mut visual_cx, "search-input", "foo\r\nbar\n");
+    assert_eq!(search_query(&search_bar, &mut visual_cx), "foobar");
+    assert_eq!(
+        match_count(&search_bar, &mut visual_cx),
+        1,
+        "a paste without its line breaks must still run the search"
+    );
+
+    paste_into(&mut visual_cx, "replace-input", "x\ny");
+    assert_eq!(replacement(&search_bar, &mut visual_cx), "xy");
+}
+
+#[gpui_kit::test]
+fn test_enter_and_shift_enter_never_insert_a_line_break(cx: &mut TestAppContext) {
+    let (search_bar, _editor, mut visual_cx) = setup_visible_search(cx, "foo foo");
+    type_query(&mut visual_cx, "foo");
+    paste_into(&mut visual_cx, "replace-input", "x");
+    visual_cx.simulate_keystrokes("enter shift-enter");
+    visual_cx.run_until_parked();
+    assert_eq!(replacement(&search_bar, &mut visual_cx), "x");
+
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("search-input", cx);
+    });
+    visual_cx.simulate_keystrokes("enter shift-enter");
+    visual_cx.run_until_parked();
+    assert_eq!(search_query(&search_bar, &mut visual_cx), "foo");
+}
+
+#[gpui_kit::test]
+fn test_tab_leaves_the_search_input_without_typing(cx: &mut TestAppContext) {
+    let (search_bar, _editor, mut visual_cx) = setup_visible_search(cx, "foo foo");
+    type_query(&mut visual_cx, "foo");
+    visual_cx.simulate_keystrokes("tab");
+    visual_cx.run_until_parked();
+
+    assert_eq!(search_query(&search_bar, &mut visual_cx), "foo");
+    assert!(!search_input_is_focused(&search_bar, &mut visual_cx));
+}
+
+#[gpui_kit::test]
+fn test_a_long_query_stays_on_one_row(cx: &mut TestAppContext) {
+    let (search_bar, _editor, mut visual_cx) = setup_visible_search(cx, "foo");
+    type_query(&mut visual_cx, &"long query ".repeat(60));
+
+    let height = visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            search_bar
+                .read(cx)
+                .search_input
+                .read(cx)
+                .display_map()
+                .wrap_row_count(),
+            1
+        );
+        window.find("search-input").bounds().size.height
+    });
+    assert_eq!(height, SEARCH_BAR_HEIGHT);
+}
+
+#[gpui_kit::test]
+fn test_clicking_above_the_row_focuses_the_field(cx: &mut TestAppContext) {
+    let (search_bar, _editor, mut visual_cx) = setup_visible_search(cx, "foo");
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("replace-input", cx);
+    });
+    assert!(!search_input_is_focused(&search_bar, &mut visual_cx));
+
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click_at("search-input", point(px(20.), px(3.)), cx);
+    });
+    visual_cx.run_until_parked();
+    assert!(search_input_is_focused(&search_bar, &mut visual_cx));
+}
+
+#[gpui_kit::test]
+fn test_opening_a_csv_file_after_a_replace_leaves_the_new_tab_without_a_bar(
+    cx: &mut TestAppContext,
+) {
+    let (fulgur, _handle, mut visual_cx) = open_fulgur_with_root(cx);
+    let (search_bar, editor) = visual_cx.update(|window, cx| {
+        let (search_bar, editor) = super::tests::active_tab_search_bar(&fulgur, window, cx);
+        editor.update(cx, |editor, cx| editor.set_value("foo bar foo", window, cx));
+        fulgur.update(cx, |this, cx| this.find_in_file(window, cx));
+        (search_bar, editor)
+    });
+    visual_cx.run_until_parked();
+    type_query(&mut visual_cx, "foo");
+    visual_cx.update(|window, cx| {
+        search_bar.update(cx, |bar, cx| {
+            bar.replace_input.update(cx, |input, cx| {
+                input.set_value("baz", window, cx);
+            });
+            bar.replace_all(window, cx);
+        });
+    });
+    visual_cx.run_until_parked();
+    assert_eq!(match_count(&search_bar, &mut visual_cx), 0);
+
+    let dir = tempfile::TempDir::new().expect("failed to create temp dir");
+    let path = dir.path().join("data.csv");
+    std::fs::write(&path, "name,kind\nfoo,bar\nbaz,foo\n").expect("failed to write file");
+    visual_cx.update(|window, cx| {
+        fulgur.update(cx, |this, cx| this.do_open_file(window, cx, path));
+    });
+    visual_cx.run_until_parked();
+
+    let (has_csv_table, new_tab_bar) = fulgur.read_with(&visual_cx, |this, cx| {
+        let has_csv_table = this
+            .get_active_editor_tab(cx)
+            .is_some_and(|editor_tab| editor_tab.csv_table.is_some());
+        (has_csv_table, this.active_search_bar(cx))
+    });
+    assert!(has_csv_table, "the CSV file must open in its own tab");
+    assert!(
+        new_tab_bar.is_none(),
+        "the new tab must not inherit a search bar"
+    );
+    visual_cx.update(|_window, cx| {
+        let bar = search_bar.read(cx);
+        assert!(bar.is_visible(), "the first tab keeps its bar open");
+        assert_eq!(bar.search_input.read(cx).value(), "foo");
+        assert_eq!(editor.read(cx).value(), "baz bar baz");
+    });
 }

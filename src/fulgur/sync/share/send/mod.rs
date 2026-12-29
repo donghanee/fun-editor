@@ -1,12 +1,12 @@
 use super::{
-    compression::compress_content,
+    compression::{compress_content, decompressed_size_cap},
     devices::Device,
     types::{ShareFileRequest, ShareResult},
 };
 use crate::fulgur::{
     settings::ServerProfile,
     sync::{
-        access_token::{TokenStateManager, get_valid_token},
+        access_token::{TokenStateManager, get_valid_token, with_valid_token},
         synchronization::{MAX_HTTP_SMALL_RESPONSE_BYTES, SynchronizationError, handle_ureq_error},
     },
     utils::crypto_helper::{self, is_valid_public_key},
@@ -37,6 +37,35 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|s| (*s).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "<non-string panic payload>".to_string())
+}
+
+/// Refuse a share its receivers would reject after decompressing it
+///
+/// ### Arguments
+/// - `content_len`: The length of the uncompressed content in bytes
+/// - `compressed_len`: The length of the gzip payload in bytes
+/// - `max_file_size_bytes`: Server-advertised maximum file size; `u64::MAX` means no limit
+///
+/// ### Errors
+/// - Returns `SynchronizationError::ContentTooCompressible` when the content is
+///   larger than `decompressed_size_cap` allows for its compressed size.
+///
+/// ### Returns
+/// - `Ok(())`: Receivers accept the content
+/// - `Err(SynchronizationError)`: Receivers would reject the content
+fn ensure_receivers_accept(
+    content_len: usize,
+    compressed_len: usize,
+    max_file_size_bytes: u64,
+) -> Result<(), SynchronizationError> {
+    let max_size = decompressed_size_cap(compressed_len, max_file_size_bytes);
+    if content_len > max_size {
+        return Err(SynchronizationError::ContentTooCompressible {
+            file_size: content_len,
+            max_size,
+        });
+    }
+    Ok(())
 }
 
 /// Encrypt compressed content for a specific device
@@ -176,7 +205,8 @@ pub fn share_file(
             _ => {}
         }
     }
-    let token = get_valid_token(profile, token_state, http_agent)?;
+    // Fail fast on missing credentials before compressing and encrypting
+    get_valid_token(profile, token_state, http_agent)?;
     let share_url = format!("{server_url}/api/share");
     let deduplication_hash = if profile.is_deduplication {
         request.file_path.as_ref().map(|path| {
@@ -193,6 +223,11 @@ pub fn share_file(
             return Err(SynchronizationError::CompressionFailed);
         }
     };
+    ensure_receivers_accept(
+        request.content.len(),
+        compressed_content.len(),
+        max_file_size_bytes,
+    )?;
     // Parallelize encryption and HTTP requests across devices
     let results: Vec<(String, Result<String, SynchronizationError>)> =
         std::thread::scope(|scope| {
@@ -202,7 +237,6 @@ pub fn share_file(
                 .map(|device_id| {
                     let device_id = device_id.clone();
                     let share_url = share_url.clone();
-                    let token = token.clone();
                     let file_name = request.file_name.clone();
                     let deduplication_hash = deduplication_hash.clone();
                     let compressed_content = compressed_content.as_slice();
@@ -233,15 +267,17 @@ pub fn share_file(
                                     return (device_id.clone(), Err(e));
                                 }
                             };
-                        let result = send_share_request(
-                            &share_url,
-                            &token,
-                            encrypted_content,
-                            &file_name,
-                            &device_id,
-                            deduplication_hash.clone(),
-                            http_agent,
-                        );
+                        let result = with_valid_token(profile, token_state, http_agent, |token| {
+                            send_share_request(
+                                &share_url,
+                                token,
+                                encrypted_content.clone(),
+                                &file_name,
+                                &device_id,
+                                deduplication_hash.clone(),
+                                http_agent,
+                            )
+                        });
                         match &result {
                             Ok(_) => {}
                             Err(e) => {

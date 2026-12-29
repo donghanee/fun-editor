@@ -2,61 +2,132 @@
 use crate::fulgur::ui::tabs::tab::TabId;
 use std::{path::PathBuf, rc::Rc};
 
-use gpui_kit::component::{WindowExt, button::ButtonVariant, dialog::DialogButtonProps, v_flex};
-use gpui_kit::{Context, ParentElement, Styled, Window, div, px};
+use gpui_kit::component::{
+    WindowExt, button::ButtonVariant, dialog::AlertDialog, dialog::DialogButtonProps, v_flex,
+};
+use gpui_kit::{Context, ParentElement, SharedString, Styled, Window, div, px};
 
+use crate::fulgur::files::file_operations::{DiskChangePolicy, EncodedSave, SnapshotFingerprint};
 use crate::fulgur::{Fulgur, ui::components_utils::UTF_8};
+
+/// Why a save cannot write the buffer faithfully in the tab's encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LossySaveReason {
+    /// The buffer holds characters the named encoding cannot represent
+    Unrepresentable(String),
+    /// The file held undecodable bytes, replaced with U+FFFD when it was read
+    LossyDecode,
+}
+
+impl LossySaveReason {
+    /// The dialog title for this reason.
+    ///
+    /// ### Returns
+    /// - `&'static str`: The title text
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Unrepresentable(_) => crate::fulgur::i18n::text("Cannot Save in Encoding"),
+            Self::LossyDecode => crate::fulgur::i18n::text("Save Replaced Characters?"),
+        }
+    }
+
+    /// The sentence explaining what would be lost.
+    ///
+    /// ### Returns
+    /// - `SharedString`: The explanation shown first in the dialog body
+    fn explanation(&self) -> SharedString {
+        match self {
+            Self::Unrepresentable(encoding) => crate::fulgur::i18n::format(
+                format_args!(
+                    "This file contains characters that cannot be represented in {encoding}."
+                ),
+                format_args!("이 파일에는 {encoding}(으)로 표현할 수 없는 문자가 있습니다."),
+            )
+            .into(),
+            Self::LossyDecode => crate::fulgur::i18n::tr(
+                "Some bytes of this file could not be decoded and were \
+                replaced with \u{FFFD} when it was opened.",
+                "파일을 열 때 해석할 수 없는 바이트를 \u{FFFD} 문자로 바꿨습니다.",
+            )
+            .into(),
+        }
+    }
+
+    /// The question asking the user to confirm the UTF-8 write.
+    ///
+    /// ### Returns
+    /// - `&'static str`: The confirmation question shown under the explanation
+    fn question(&self) -> &'static str {
+        match self {
+            Self::Unrepresentable(_) => crate::fulgur::i18n::text(
+                "Save it as UTF-8 instead? This changes the file's encoding.",
+            ),
+            Self::LossyDecode => crate::fulgur::i18n::tr(
+                "Save it as UTF-8 anyway? The saved file keeps the replacement characters, \
+                 not the original bytes.",
+                "그래도 UTF-8로 저장할까요? 원래 바이트 대신 바뀐 문자가 저장됩니다.",
+            ),
+        }
+    }
+}
+
+/// Lay out a lossy-save confirmation: title, explanation and the UTF-8 buttons.
+///
+/// ### Arguments
+/// - `modal`: The alert dialog to fill
+/// - `reason`: Why the save cannot be written faithfully
+///
+/// ### Returns
+/// - `AlertDialog`: The dialog with its content and buttons, without handlers
+fn lossy_save_alert(modal: AlertDialog, reason: &LossySaveReason) -> AlertDialog {
+    modal
+        .title(div().text_size(px(16.)).child(reason.title()))
+        .keyboard(true)
+        .button_props(
+            DialogButtonProps::default()
+                .show_cancel(true)
+                .cancel_text(crate::fulgur::i18n::text("Cancel"))
+                .cancel_variant(ButtonVariant::Secondary)
+                .ok_text(crate::fulgur::i18n::text("Save as UTF-8"))
+                .ok_variant(ButtonVariant::Primary),
+        )
+        .close_button(false)
+        .child(
+            v_flex()
+                .gap_2()
+                .child(reason.explanation())
+                .child(reason.question()),
+        )
+        .on_cancel(|_, _, _| true)
+}
 
 impl Fulgur {
     /// Show a confirmation dialog when saving would lose data through encoding.
     ///
     /// ### Arguments
     /// - `tab_id`: Stable id of the tab being saved
-    /// - `encoding`: The current encoding label that cannot represent the text
+    /// - `reason`: Why the tab cannot be saved faithfully in its encoding
     /// - `window`: The window to show the dialog in
     /// - `cx`: The application context
-    pub fn show_lossy_save_dialog(
-        &self,
+    pub(crate) fn show_lossy_save_dialog(
         tab_id: TabId,
-        encoding: &str,
+        reason: LossySaveReason,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let entity = cx.entity().clone();
-        let encoding = encoding.to_string();
         window.open_alert_dialog(cx, move |modal, _, _| {
             let entity_for_ok = entity.clone();
-            modal
-                .title(div().text_size(px(16.)).child(crate::fulgur::i18n::text("Cannot Save in Encoding")))
-                .keyboard(true)
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .cancel_text(crate::fulgur::i18n::text("Cancel"))
-                        .cancel_variant(ButtonVariant::Secondary)
-                        .ok_text(crate::fulgur::i18n::text("Save as UTF-8"))
-                        .ok_variant(ButtonVariant::Primary),
-                )
-                .close_button(false)
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(format!(
-                            "This file contains characters that cannot be represented in {encoding}."
-                        ))
-                        .child(crate::fulgur::i18n::text("Save it as UTF-8 instead? This changes the file's encoding.")),
-                )
-                .on_ok(move |_, window, cx| {
-                    entity_for_ok.update(cx, |this, cx| {
-                        this.update_editor_tab(tab_id, cx, |editor_tab, _| {
-                            editor_tab.encoding = UTF_8.to_string();
-                            editor_tab.lossy_decode = false;
-                        });
-                        this.save_file(window, cx);
+            lossy_save_alert(modal, &reason).on_ok(move |_, window, cx| {
+                entity_for_ok.update(cx, |this, cx| {
+                    this.update_editor_tab(tab_id, cx, |editor_tab, _| {
+                        editor_tab.encoding = UTF_8.to_string();
+                        editor_tab.lossy_decode = false;
                     });
-                    true
-                })
-                .on_cancel(|_, _, _| true)
+                    this.save_editor_tab(tab_id, DiskChangePolicy::Prompt, None, window, cx);
+                });
+                true
+            })
         });
     }
 
@@ -65,70 +136,49 @@ impl Fulgur {
     /// ### Arguments
     /// - `tab_id`: Stable id of the tab being saved
     /// - `path`: The chosen destination path
-    /// - `contents`: The editor text to write as UTF-8 on confirm
-    /// - `encoding`: The current encoding label that cannot represent the text
+    /// - `snapshot`: The editor text in file form, as UTF-8 bytes written on
+    ///   confirm, with its identity
+    /// - `reason`: Why the tab cannot be saved faithfully in its encoding
     /// - `window`: The window to show the dialog in
     /// - `cx`: The application context
-    pub fn show_lossy_save_as_dialog(
-        &self,
+    pub(crate) fn show_lossy_save_as_dialog(
         tab_id: TabId,
         path: PathBuf,
-        contents: String,
-        encoding: &str,
+        snapshot: (Vec<u8>, SnapshotFingerprint),
+        reason: LossySaveReason,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let entity = cx.entity().clone();
-        let encoding = encoding.to_string();
         // The builder runs on every render, so it must share the buffer rather than copy it.
-        let contents: Rc<str> = contents.into();
+        let (utf8_bytes, fingerprint) = snapshot;
+        let utf8_bytes: Rc<[u8]> = utf8_bytes.into();
         window.open_alert_dialog(cx, move |modal, _, _| {
             let entity_for_ok = entity.clone();
             let path = path.clone();
-            let contents = Rc::clone(&contents);
-            modal
-                .title(div().text_size(px(16.)).child(crate::fulgur::i18n::text("Cannot Save in Encoding")))
-                .keyboard(true)
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .cancel_text(crate::fulgur::i18n::text("Cancel"))
-                        .cancel_variant(ButtonVariant::Secondary)
-                        .ok_text(crate::fulgur::i18n::text("Save as UTF-8"))
-                        .ok_variant(ButtonVariant::Primary),
-                )
-                .close_button(false)
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(format!(
-                            "This file contains characters that cannot be represented in {encoding}."
-                        ))
-                        .child(crate::fulgur::i18n::text("Save it as UTF-8 instead? This changes the file's encoding.")),
-                )
-                .on_ok(move |_, window, cx| {
-                    entity_for_ok.update(cx, |this, cx| {
-                        this.finalize_save_as(
-                            tab_id,
-                            &path,
-                            (&contents, contents.as_bytes(), UTF_8.to_string()),
-                            window,
-                            cx,
-                        );
-                    });
-                    true
-                })
-                .on_cancel(|_, _, _| true)
+            let utf8_bytes = Rc::clone(&utf8_bytes);
+            lossy_save_alert(modal, &reason).on_ok(move |_, window, cx| {
+                entity_for_ok.update(cx, |this, cx| {
+                    let encoded = EncodedSave {
+                        bytes: utf8_bytes.to_vec(),
+                        encoding: UTF_8.to_string(),
+                        fingerprint,
+                    };
+                    this.finalize_save_as(tab_id, &path, encoded, None, window, cx);
+                });
+                true
+            })
         });
     }
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests {
+    use super::LossySaveReason;
     use crate::fulgur::{
         Fulgur,
         editor_tab::{TabLocation, replace_editor_text},
-        tab::TabId,
+        tab::{Tab, TabId},
         ui::components_utils::UTF_8,
     };
     use crate::test_support::{dispatch_dialog_action, has_active_dialog, setup_fulgur_with_root};
@@ -364,6 +414,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn test_lossy_save_confirm_saves_dialog_tab_not_active_tab(cx: &mut TestAppContext) {
+        let (fulgur, mut visual_cx) = setup_fulgur_with_root(cx);
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let lossy_path = dir.path().join("legacy.txt");
+        let active_path = dir.path().join("active.txt");
+        let lossy_tab_id =
+            open_legacy_tab(&fulgur, &mut visual_cx, &lossy_path, UNMAPPABLE_TEXT, false);
+        visual_cx.update(|window, cx| fulgur.update(cx, |this, cx| this.new_tab(window, cx)));
+        let active_tab_id =
+            open_legacy_tab(&fulgur, &mut visual_cx, &active_path, "active edit", false);
+        assert_ne!(
+            visual_cx.update(|_, cx| fulgur.read(cx).active_tab(cx).map(Tab::id)),
+            Some(lossy_tab_id),
+            "the dialog's tab must not be the active one"
+        );
+
+        // A refused background write opens the dialog for its own tab, whichever tab is active.
+        visual_cx.update(|window, cx| {
+            fulgur.update(cx, |_, cx| {
+                Fulgur::show_lossy_save_dialog(
+                    lossy_tab_id,
+                    LossySaveReason::Unrepresentable(LEGACY_ENCODING.to_string()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        visual_cx.run_until_parked();
+        assert!(has_active_dialog(&mut visual_cx));
+
+        dispatch_dialog_action(&mut visual_cx, Confirm { secondary: false });
+        assert_eq!(
+            std::fs::read(&lossy_path).expect("file should exist"),
+            UNMAPPABLE_TEXT.as_bytes(),
+            "confirming must write the tab the dialog was opened for"
+        );
+        let lossy_tab = snapshot_tab(&fulgur, &mut visual_cx, lossy_tab_id);
+        assert_eq!(lossy_tab.encoding, UTF_8);
+        assert!(!lossy_tab.modified);
+
+        assert_eq!(
+            std::fs::read(&active_path).expect("file should exist"),
+            LEGACY_BYTES,
+            "the active tab must not be written by another tab's dialog"
+        );
+        let active_tab = snapshot_tab(&fulgur, &mut visual_cx, active_tab_id);
+        assert_eq!(active_tab.encoding, LEGACY_ENCODING);
+        assert!(active_tab.modified);
+    }
+
+    #[gpui_kit::test]
     fn test_lossy_save_as_cancel_writes_nothing(cx: &mut TestAppContext) {
         let (fulgur, mut visual_cx) = setup_fulgur_with_root(cx);
         let dir = TempDir::new().expect("failed to create temp dir");
@@ -381,5 +482,54 @@ mod tests {
         assert_eq!(tab.path, Some(source));
         assert_eq!(tab.encoding, LEGACY_ENCODING);
         assert!(tab.modified);
+    }
+
+    #[gpui_kit::test]
+    fn test_lossy_decoded_save_as_asks_then_clears_flag(cx: &mut TestAppContext) {
+        let (fulgur, mut visual_cx) = setup_fulgur_with_root(cx);
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let source = dir.path().join("lossy_decoded.txt");
+        let destination = dir.path().join("copy.txt");
+        // The text is representable in windows-1252: only the lossy-decode flag forces the prompt.
+        let tab_id = open_legacy_tab(&fulgur, &mut visual_cx, &source, "café", true);
+
+        save_active_tab_as(&fulgur, &mut visual_cx, &destination);
+        assert!(
+            has_active_dialog(&mut visual_cx),
+            "Save As of a lossily decoded file must ask before writing"
+        );
+        assert!(
+            !destination.exists(),
+            "nothing may be written while the dialog is open"
+        );
+
+        dispatch_dialog_action(&mut visual_cx, Confirm { secondary: false });
+        assert_eq!(
+            std::fs::read(&destination).expect("destination should exist"),
+            "café".as_bytes()
+        );
+        let tab = snapshot_tab(&fulgur, &mut visual_cx, tab_id);
+        assert_eq!(tab.encoding, UTF_8);
+        assert!(!tab.lossy_decode, "the written file matches the buffer");
+        assert!(!tab.modified);
+
+        visual_cx.update(|window, cx| {
+            fulgur.update(cx, |this, cx| {
+                this.update_editor_tab(tab_id, cx, |editor_tab, cx| {
+                    editor_tab.content.update(cx, |state, cx| {
+                        replace_editor_text(state, "café au lait", window, cx);
+                    });
+                });
+            });
+        });
+        save_active_tab(&fulgur, &mut visual_cx);
+        assert!(
+            !has_active_dialog(&mut visual_cx),
+            "a later save of the cleanly written file must not ask again"
+        );
+        assert_eq!(
+            std::fs::read(&destination).expect("destination should exist"),
+            "café au lait".as_bytes()
+        );
     }
 }

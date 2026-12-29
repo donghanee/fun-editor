@@ -1,3 +1,4 @@
+// Modified for Fun Editor. Original Fulgur license and notices apply.
 //! Translate GPUI keystrokes into the bytes an `xterm-256color` PTY expects.
 use gpui_kit::Keystroke;
 
@@ -10,6 +11,8 @@ pub(super) enum KeyInput {
     Bytes(Vec<u8>),
     /// Copy selected terminal text to the local clipboard.
     Copy,
+    /// Include scrollback when selecting terminal output.
+    SelectAll,
     /// Paste the clipboard into the shell and consume the keystroke.
     Paste,
     /// Leave the keystroke to text input or to the application shortcuts.
@@ -34,6 +37,7 @@ pub(super) fn key_input(keystroke: &Keystroke, app_cursor: bool, macos: bool) ->
     let key = keystroke.key.as_str();
     if clipboard_modifiers(keystroke, macos) {
         match key {
+            "a" if !macos || !m.shift => return KeyInput::SelectAll,
             "c" if !macos || !m.shift => return KeyInput::Copy,
             "v" => return KeyInput::Paste,
             _ => {}
@@ -252,6 +256,11 @@ mod tests {
 
     #[test]
     fn clipboard_actions_use_the_platform_chords() {
+        assert_eq!(input("cmd-a", false, true), KeyInput::SelectAll);
+        assert_eq!(input("ctrl-shift-a", false, false), KeyInput::SelectAll);
+        assert_eq!(input("cmd-shift-a", false, true), KeyInput::Pass);
+        assert_eq!(input("ctrl-a", false, false), KeyInput::Bytes(vec![1]));
+        assert_eq!(input("ctrl-a", false, true), KeyInput::Bytes(vec![1]));
         assert_eq!(input("cmd-c", false, true), KeyInput::Copy);
         assert_eq!(input("ctrl-shift-c", false, false), KeyInput::Copy);
         assert_eq!(input("ctrl-c", false, false), KeyInput::Bytes(vec![3]));

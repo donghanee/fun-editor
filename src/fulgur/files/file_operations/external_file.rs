@@ -190,7 +190,14 @@ mod tests {
         let deliver = |view: &mut gpui_kit::VisualTestContext, url, bytes: &[u8], mode| {
             let mut spec = parse_remote_url(url).unwrap();
             spec.profile_read_only = true;
-            let result = Fulgur::remote_file_open_result(&spec, bytes.to_vec());
+            let result = Fulgur::remote_file_open_result(
+                &spec,
+                bytes.to_vec(),
+                crate::fulgur::sync::ssh::sftp::RemoteFileVersion::after_write(
+                    None,
+                    bytes.len() as u64,
+                ),
+            );
             view.update(|w, cx| {
                 app.update(cx, |this, cx| {
                     this.pending_remote_open

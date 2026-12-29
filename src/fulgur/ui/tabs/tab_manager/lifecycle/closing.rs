@@ -125,9 +125,11 @@ impl Fulgur {
             return;
         }
         let keep_id = self.tabs[index].read(cx).id();
+        let spared_source_id = self.preview_source_id(keep_id, cx);
         let tab_ids: Vec<TabId> = self.tabs[0..index]
             .iter()
             .map(|t| t.read(cx).id())
+            .filter(|id| Some(*id) != spared_source_id)
             .collect();
         for tab_id in tab_ids {
             if !self.tabs.iter().any(|t| t.read(cx).id() == tab_id) {
@@ -176,9 +178,11 @@ impl Fulgur {
             return;
         }
         let keep_id = self.tabs[index].read(cx).id();
+        let spared_source_id = self.preview_source_id(keep_id, cx);
         let tab_ids: Vec<TabId> = self.tabs[(index + 1)..]
             .iter()
             .map(|t| t.read(cx).id())
+            .filter(|id| Some(*id) != spared_source_id)
             .collect();
         for tab_id in tab_ids {
             if !self.tabs.iter().any(|t| t.read(cx).id() == tab_id) {
@@ -226,11 +230,12 @@ impl Fulgur {
         if self.tabs.len() <= 1 || self.tab_index_of(keep_id, cx).is_none() {
             return;
         }
+        let spared_source_id = self.preview_source_id(keep_id, cx);
         let tab_ids: Vec<TabId> = self
             .tabs
             .iter()
             .map(|t| t.read(cx).id())
-            .filter(|id| *id != keep_id)
+            .filter(|id| *id != keep_id && Some(*id) != spared_source_id)
             .collect();
         for tab_id in tab_ids {
             if !self.tabs.iter().any(|t| t.read(cx).id() == tab_id) {
@@ -286,6 +291,24 @@ impl Fulgur {
         }
     }
 
+    /// Find the source editor of a Markdown preview tab
+    ///
+    /// ### Arguments
+    /// - `tab_id`: The ID of the candidate preview tab
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `Some(TabId)`: The source editor of the preview tab `tab_id`
+    /// - `None`: If `tab_id` is not an open Markdown preview tab
+    fn preview_source_id(&self, tab_id: TabId, cx: &gpui_kit::App) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .map(|t| t.read(cx))
+            .find(|t| t.id() == tab_id)?
+            .as_markdown_preview()
+            .map(|preview| preview.source_tab_id)
+    }
+
     /// Remove a tab by ID and manage focus
     ///
     /// ### Arguments
@@ -311,12 +334,12 @@ impl Fulgur {
             // the rest of its owned state with it.
             self.tabs.remove(pos);
             self.close_tab_manage_focus(window, cx, pos);
-            self.inflight_remote_restore.remove(&tab_id);
+            self.inflight_content_loads.remove(&tab_id);
             self.latest_remote_open_request_by_tab.remove(&tab_id);
             self.latest_remote_save_request_by_tab.remove(&tab_id);
             self.clear_log_tail(tab_id);
             if let Some(path) = path_to_unwatch {
-                self.unwatch_file(&path);
+                self.release_file_watch(&path, cx);
             }
             if let Some(preview_id) = linked_preview_id
                 && let Some(preview_pos) = self.tab_index_of(preview_id, cx)

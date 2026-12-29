@@ -55,7 +55,7 @@ impl Fulgur {
     /// - `path`: The path the tab is expected to still point at
     /// - `window`: The window context
     /// - `cx`: The application context
-    fn reload_watched_tab_by_id(
+    pub(super) fn reload_watched_tab_by_id(
         &mut self,
         tab_id: TabId,
         path: &Path,
@@ -92,7 +92,7 @@ impl Fulgur {
         let disk_modified = file_modified_system_time(path);
         self.update_editor_tab(tab_id, cx, |editor_tab, _| {
             if editor_tab.file_path().is_some_and(|p| p == path) {
-                editor_tab.file_last_modified = disk_modified;
+                editor_tab.record_disk_version(disk_modified);
             }
         });
     }

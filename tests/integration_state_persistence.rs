@@ -75,6 +75,7 @@ fn create_file_tab_unmodified(tab_id: u64) -> TabState {
         share: None,
         encoding: None,
         lossy_decode: false,
+        line_ending: None,
     }
 }
 
@@ -107,6 +108,7 @@ fn create_file_tab_modified(tab_id: u64) -> TabState {
         share: None,
         encoding: None,
         lossy_decode: false,
+        line_ending: None,
     }
 }
 
@@ -132,6 +134,7 @@ fn create_unsaved_tab(tab_id: u64) -> TabState {
         share: None,
         encoding: None,
         lossy_decode: false,
+        line_ending: None,
     }
 }
 
@@ -443,6 +446,7 @@ fn test_state_roundtrip_with_real_temp_files() {
                     share: None,
                     encoding: None,
                     lossy_decode: false,
+                    line_ending: None,
                 },
                 TabState {
                     cursor: gpui_kit::component::input::Position::default(),
@@ -458,6 +462,7 @@ fn test_state_roundtrip_with_real_temp_files() {
                     share: None,
                     encoding: None,
                     lossy_decode: false,
+                    line_ending: None,
                 },
             ],
             active_tab_index: Some(0),
@@ -507,6 +512,7 @@ fn test_state_roundtrip_with_unicode_content() {
                 share: None,
                 encoding: None,
                 lossy_decode: false,
+                line_ending: None,
             }],
             active_tab_index: Some(0),
             window_bounds: SerializedWindowBounds::default(),
@@ -694,6 +700,7 @@ fn test_state_roundtrip_preserves_remote_spec_without_password_fields() {
                 share: None,
                 encoding: None,
                 lossy_decode: false,
+                line_ending: None,
             }],
             active_tab_index: Some(0),
             window_bounds: SerializedWindowBounds::default(),
@@ -746,6 +753,7 @@ fn test_state_preserves_window_order() {
                 share: None,
                 encoding: None,
                 lossy_decode: false,
+                line_ending: None,
             }],
             active_tab_index: Some(0),
             window_bounds: SerializedWindowBounds {

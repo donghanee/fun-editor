@@ -1,5 +1,8 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
-use crate::fulgur::{Fulgur, tab::TabId};
+use crate::fulgur::{
+    Fulgur,
+    tab::{Tab, TabId},
+};
 use gpui_kit::{App, Context, Focusable, Window};
 
 impl Fulgur {
@@ -42,18 +45,31 @@ impl Fulgur {
         {
             self.stop_log_poll_task(previous_id);
         }
+        if self.active_tab_id != Some(tab_id) {
+            self.reveal_settings_group(tab_id, cx);
+        }
         self.active_tab_id = Some(tab_id);
         // Deferred like every other tab bar scroll, so the latest request wins over an
         // older one (such as the restored tab's) still waiting for the bar's layout.
         self.request_tab_scroll(tab_id, cx);
-        if self.search_bar.read(cx).is_visible() {
-            let content = self
-                .get_active_editor_tab(cx)
-                .map(|editor_tab| editor_tab.content.clone());
-            self.search_bar
-                .update(cx, |bar, cx| bar.refresh_matches(content, cx));
-        }
         cx.notify();
+    }
+
+    /// Bring a settings tab coming back on screen to the group it was showing
+    ///
+    /// ### Arguments
+    /// - `tab_id`: The id of the tab becoming active, ignored unless it is the settings tab
+    /// - `cx`: The application context
+    fn reveal_settings_group(&self, tab_id: TabId, cx: &mut App) {
+        let settings_tab = self
+            .tab_entity_of(tab_id, cx)
+            .and_then(|tab| match tab.read(cx) {
+                Tab::Settings(settings_tab) => Some(settings_tab.clone()),
+                _ => None,
+            });
+        if let Some(settings_tab) = settings_tab {
+            settings_tab.reveal_selected_group(cx);
+        }
     }
 
     /// Run the effects a tab needs when it becomes the active one
@@ -74,17 +90,18 @@ impl Fulgur {
             .filter(|path| {
                 self.file_watch_state
                     .pending_conflicts
-                    .contains_key(path.as_path())
+                    .contains(path.as_path())
             })
             .cloned();
         if let Some(path) = pending_conflict_path {
             self.file_watch_state.pending_conflicts.remove(&path);
             self.show_file_conflict_dialog(&path, tab_id, window, cx);
         }
-        self.load_active_tab_remote_content(window, cx);
+        self.load_active_tab_pending_content(window, cx);
+        // A placeholder log tab turns its log view on once its read lands.
         if self
             .editor_tab(tab_id, cx)
-            .is_some_and(|editor_tab| editor_tab.log_view)
+            .is_some_and(|editor_tab| editor_tab.log_view && !editor_tab.awaiting_content)
         {
             self.resume_log_view(tab_id, window, cx);
         }
@@ -116,7 +133,6 @@ impl Fulgur {
     /// - `window`: The window to focus the tab in
     /// - `cx`: The application context
     pub fn focus_active_tab(&self, window: &mut Window, cx: &mut App) {
-        use crate::fulgur::tab::Tab;
         let handle = match self.active_tab(cx) {
             Some(Tab::Editor(tab)) => tab.content.read(cx).focus_handle(cx),
             Some(Tab::Shell(tab)) => tab.view.read(cx).focus_handle(cx),

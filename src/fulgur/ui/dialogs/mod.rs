@@ -1,9 +1,12 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 pub mod about;
 pub(crate) mod application_close;
-
+pub mod delete_theme;
 pub mod file_browser;
 pub mod file_watcher;
+pub mod initial_focus;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod interaction_tests;
 pub mod jump_line;
 pub mod large_file_close;
 pub mod lossy_save;
@@ -13,6 +16,8 @@ pub mod path_browser;
 pub mod remote_path_browser;
 pub mod remote_url_combo;
 pub mod rename_tab;
+pub mod replace_theme;
+pub mod save_conflict;
 pub mod ssh_challenge;
 pub mod ssh_host_fingerprint;
 pub mod ssh_passphrase;

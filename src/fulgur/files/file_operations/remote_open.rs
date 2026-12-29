@@ -1,22 +1,29 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 use super::{
-    encoding::{detect_encoding_and_decode, looks_binary},
+    encoding::{detect_encoding_and_decode, large_file_notice, looks_binary},
     remote_ssh_task::{SshTaskContext, SshWork, spawn_ssh_task},
     remote_types::{
         PendingRemoteOpenOutcome, RemoteBrowseResult, RemoteFileResult, RemoteOpenResult,
         RemoteOpenTaskParams, RemoteReloadGuard, SSH_CONNECTION_TIMEOUT_LABEL,
     },
 };
-use crate::fulgur::ui::tabs::{editor_tab::TabLocation, tab::TabId};
+use crate::fulgur::ui::tabs::{
+    editor_tab::{LARGE_FILE_THRESHOLD_BYTES, TabLocation},
+    tab::TabId,
+};
 use crate::fulgur::{
     Fulgur,
     explorer::OpenRequest,
+    shared_state::AppNotification,
     sync::ssh::{
         self,
         url::{RemoteSpec, format_remote_history_url, format_remote_url},
     },
     ui::notifications::progress::CancelCallback,
+    window_manager::WindowManager,
 };
+use futures::channel::mpsc::UnboundedSender;
+use gpui_kit::SharedString;
 use gpui_kit::component::{WindowExt, notification::NotificationType};
 use parking_lot::Mutex;
 use std::sync::{
@@ -81,8 +88,53 @@ impl Fulgur {
             }
             return;
         }
-        self.last_failed_remote_open_url = Some(format_remote_url(&spec));
         self.open_remote_file_with_target(window, cx, spec, None, record_in_history, request);
+    }
+
+    /// Bring forward a remote file that is already open instead of opening it twice.
+    ///
+    /// A tab of this window is focused. A tab of another window is reported with a
+    /// notification, like an already open local file.
+    ///
+    /// ### Arguments
+    /// - `spec`: The remote location, with its user resolved
+    /// - `window`: The window the open was requested in
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `true`: The file is already open, in this window or another one
+    /// - `false`: No window has the file open
+    pub(super) fn reveal_open_remote_file(
+        &mut self,
+        spec: &RemoteSpec,
+        mode: impl FnOnce() -> Option<crate::fulgur::explorer::OpenMode>,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> bool {
+        if let Some(tab_index) = self.find_tab_by_remote_spec(spec, cx) {
+            if let Some(mode) = mode() {
+                self.focus_open_editor(tab_index, mode, window, cx);
+            }
+            return true;
+        }
+        let Some(existing_window_id) =
+            cx.global::<WindowManager>()
+                .find_window_with_remote_spec(spec, self.window_id, cx)
+        else {
+            return false;
+        };
+        let file_name = spec.file_name();
+        let message = crate::fulgur::i18n::format(
+            format_args!("File '{file_name}' is already open in another window"),
+            format_args!("‘{file_name}’ 파일은 다른 창에 열려 있습니다."),
+        );
+        window.push_notification((NotificationType::Info, SharedString::from(message)), cx);
+        log::debug!(
+            "Remote file {}:{} is already open in window {existing_window_id:?}",
+            spec.host,
+            spec.path
+        );
+        true
     }
 
     /// Start loading a remote file and apply the result either to a new tab or an existing tab.
@@ -129,6 +181,15 @@ impl Fulgur {
                 return;
             }
             let history_url = record_in_history.then(|| format_remote_history_url(&spec));
+            if target_tab_id.is_none() {
+                if fulgur.reveal_open_remote_file(&spec, || request.finish(), window, cx) {
+                    if let Some(history_url) = history_url {
+                        Self::record_remote_history_url(history_url, cx);
+                    }
+                    return;
+                }
+                fulgur.last_failed_remote_open_url = Some(format_remote_url(&spec));
+            }
             fulgur.spawn_ssh_open_task(
                 window,
                 cx,
@@ -193,15 +254,17 @@ impl Fulgur {
         );
     }
 
-    /// Start reading the remote file of the active tab if it is still a placeholder.
+    /// Start reading the file of the active tab if it is still a placeholder.
     ///
     /// Does nothing for any other tab, or when that read is already running. A
     /// modified buffer is left alone, because the read would replace its text.
+    /// A restored local tab normally starts its read at restore; this covers a
+    /// placeholder that reached another window through a tab transfer.
     ///
     /// ### Arguments
     /// - `window`: The window context
     /// - `cx`: The application context
-    pub(crate) fn load_active_tab_remote_content(
+    pub(crate) fn load_active_tab_pending_content(
         &mut self,
         window: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
@@ -209,23 +272,26 @@ impl Fulgur {
         let Some(editor_tab) = self.get_active_editor_tab(cx) else {
             return;
         };
-        if !editor_tab.awaiting_remote_content
+        if !editor_tab.awaiting_content
             || editor_tab.modified
-            || self.inflight_remote_restore.contains(&editor_tab.id)
+            || self.inflight_content_loads.contains(&editor_tab.id)
         {
             return;
         }
-        let TabLocation::Remote(spec) = &editor_tab.location else {
-            return;
-        };
-        let (tab_id, spec) = (editor_tab.id, spec.clone());
-        self.ensure_remote_tab_loaded(window, cx, tab_id, spec);
+        let tab_id = editor_tab.id;
+        match editor_tab.location.clone() {
+            TabLocation::Remote(spec) => self.ensure_remote_tab_loaded(window, cx, tab_id, spec),
+            TabLocation::Local(path) => {
+                self.load_placeholder_file_content(tab_id, path, window, cx);
+            }
+            TabLocation::Untitled | TabLocation::Shared(_) => {}
+        }
     }
 
-    /// Refuse to write the active tab while it is a placeholder for a remote file.
+    /// Refuse to write the active tab while it is a placeholder for a file.
     ///
-    /// Its buffer is not the file's content, so a Save would replace the remote
-    /// file with it and a Save As would write an empty copy. The read is started
+    /// Its buffer is not the file's content, so a Save would replace the file
+    /// with it and a Save As would write an empty copy. The read is started
     /// instead, so that the user can save again once the content has arrived.
     ///
     /// ### Arguments
@@ -235,23 +301,24 @@ impl Fulgur {
     /// ### Returns
     /// - `true`: The active tab is a placeholder and must not be written
     /// - `false`: The active tab can be saved
-    pub(crate) fn refuse_save_of_unloaded_remote_tab(
+    pub(crate) fn refuse_save_of_unloaded_tab(
         &mut self,
         window: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> bool {
         let is_placeholder = self
             .get_active_editor_tab(cx)
-            .is_some_and(|editor_tab| editor_tab.awaiting_remote_content);
+            .is_some_and(|editor_tab| editor_tab.awaiting_content);
         if !is_placeholder {
             return false;
         }
-        self.load_active_tab_remote_content(window, cx);
+        self.load_active_tab_pending_content(window, cx);
         window.push_notification(
             (
                 NotificationType::Warning,
-                gpui_kit::SharedString::from(crate::fulgur::i18n::text(
-                    "This remote file has not loaded yet, so it was not saved. Loading it now.",
+                gpui_kit::SharedString::from(crate::fulgur::i18n::tr(
+                    "This file has not loaded yet, so it was not saved. Loading it now.",
+                    "파일을 아직 불러오지 못해 저장하지 않았습니다. 지금 불러옵니다.",
                 )),
             ),
             cx,
@@ -264,15 +331,19 @@ impl Fulgur {
     /// ### Arguments
     /// - `spec`: Location the bytes were read from.
     /// - `bytes`: Raw remote file contents.
+    /// - `version`: Version of the file the bytes were read from.
     ///
     /// ### Returns
     /// - `RemoteOpenResult::File`: The decoded text file.
     /// - `RemoteOpenResult::Binary`: The bytes look binary and were not decoded.
-    pub(super) fn remote_file_open_result(spec: &RemoteSpec, bytes: Vec<u8>) -> RemoteOpenResult {
+    pub(super) fn remote_file_open_result(
+        spec: &RemoteSpec,
+        bytes: Vec<u8>,
+        version: ssh::sftp::RemoteFileVersion,
+    ) -> RemoteOpenResult {
         if looks_binary(&bytes) {
             return RemoteOpenResult::Binary(spec.clone(), bytes);
         }
-        let version = ssh::sftp::content_version(&bytes);
         let decoded = detect_encoding_and_decode(bytes);
         RemoteOpenResult::File(RemoteFileResult {
             version: Some(version),
@@ -280,8 +351,46 @@ impl Fulgur {
             file_size: decoded.byte_len,
             content: decoded.content,
             encoding: decoded.encoding,
+            line_ending: decoded.line_ending,
             lossy: decoded.lossy,
         })
+    }
+
+    /// Read a remote file into an open result, announcing it first when it is large.
+    ///
+    /// ### Arguments
+    /// - `session`: Established SSH session with SFTP subsystem.
+    /// - `spec`: Location of the file.
+    /// - `remote_path`: Path to read, `spec.path` or its resolved form.
+    /// - `notification_tx`: App notification channel used for the large-file notice.
+    ///
+    /// ### Errors
+    /// - Returns an `SshError` when the file is refused or cannot be read.
+    ///
+    /// ### Returns
+    /// - `Ok(RemoteOpenResult::File)`: The decoded text file.
+    /// - `Ok(RemoteOpenResult::Binary)`: The file contents look binary.
+    /// - `Err(SshError)`: The path is not a regular file, is too large, or failed to read.
+    fn read_remote_file_open_result(
+        session: &ssh::session::SshSession,
+        spec: &RemoteSpec,
+        remote_path: &str,
+        notification_tx: &UnboundedSender<AppNotification>,
+    ) -> Result<RemoteOpenResult, ssh::error::SshError> {
+        let (bytes, version) =
+            ssh::sftp::read_versioned_file(session, remote_path, |reported_size| {
+                if reported_size > LARGE_FILE_THRESHOLD_BYTES {
+                    let file_name = remote_path.rsplit('/').next().unwrap_or(remote_path);
+                    let notice = AppNotification::foreground(
+                        NotificationType::Info,
+                        large_file_notice(file_name),
+                    );
+                    if notification_tx.unbounded_send(notice).is_err() {
+                        log::debug!("Notification channel closed, dropping the large-file notice");
+                    }
+                }
+            })?;
+        Ok(Self::remote_file_open_result(spec, bytes, version))
     }
 
     /// Resolve a remote open request into either file contents or a browse fallback.
@@ -289,27 +398,33 @@ impl Fulgur {
     /// ### Arguments
     /// - `session`: Established SSH session with SFTP subsystem.
     /// - `spec`: Requested remote location.
+    /// - `notification_tx`: App notification channel used for the large-file notice.
+    ///
+    /// ### Errors
+    /// - Returns an `SshError` when classification, listing or reading fails, or when the
+    ///   target is a device, a FIFO or a socket.
     ///
     /// ### Returns
     /// - `Ok(RemoteOpenResult::File)`: Target is a readable file.
     /// - `Ok(RemoteOpenResult::Binary)`: Target is a file whose contents look binary.
     /// - `Ok(RemoteOpenResult::Browse)`: Target is a directory or missing path.
-    /// - `Err(SshError)`: Remote classification or I/O failure.
+    /// - `Err(SshError)`: Remote classification or I/O failure, or a non-regular file.
     fn resolve_remote_open_result(
         session: &ssh::session::SshSession,
         spec: &RemoteSpec,
+        notification_tx: &UnboundedSender<AppNotification>,
     ) -> Result<RemoteOpenResult, ssh::error::SshError> {
         use ssh::sftp::{
             RemotePathKind, classify_remote_path, closest_existing_remote_directory,
-            resolve_home_relative_path,
+            not_regular_file_error, resolve_home_relative_path,
         };
 
         let path = resolve_home_relative_path(session, &spec.path)?;
         match classify_remote_path(session, &path)? {
             RemotePathKind::File => {
-                let bytes = ssh::sftp::read_remote_file(session, &path)?;
-                Ok(Self::remote_file_open_result(spec, bytes))
+                Self::read_remote_file_open_result(session, spec, &path, notification_tx)
             }
+            RemotePathKind::Other => Err(not_regular_file_error(&path)),
             RemotePathKind::Directory => {
                 Self::build_remote_browse_result(session, spec, &path, None)
             }
@@ -389,11 +504,12 @@ impl Fulgur {
             history_url,
         } = params;
         if let Some(tab_id) = target_tab_id {
-            self.inflight_remote_restore.insert(tab_id);
+            self.inflight_content_loads.insert(tab_id);
         }
         let pending_remote_open = Arc::clone(&self.pending_remote_open);
         let from_explorer = request.is_explorer();
         let cancel_request = request.clone();
+        let notification_tx = Fulgur::shared_state(cx).notification_tx.clone();
 
         let entity_weak = cx.entity().downgrade();
         let cancel_callback: Option<CancelCallback> = Some(Box::new(move |_window, cx| {
@@ -402,7 +518,7 @@ impl Fulgur {
                 entity.update(cx, |fulgur, _cx| {
                     if let Some(tab_id) = target_tab_id {
                         fulgur.latest_remote_open_request_by_tab.remove(&tab_id);
-                        fulgur.inflight_remote_restore.remove(&tab_id);
+                        fulgur.inflight_content_loads.remove(&tab_id);
                     }
                 });
             }
@@ -423,13 +539,16 @@ impl Fulgur {
                     let path = ssh::sftp::document_path(session, root, &spec.path)?;
                     let mut resolved = spec.clone();
                     resolved.path = path;
-                    ssh::sftp::read_remote_file(session, &resolved.path)
-                        .map(|bytes| Self::remote_file_open_result(&resolved, bytes))
+                    Self::read_remote_file_open_result(
+                        session,
+                        &resolved,
+                        &resolved.path,
+                        &notification_tx,
+                    )
                 } else if target_tab_id.is_some() || from_explorer {
-                    ssh::sftp::read_remote_file(session, &spec.path)
-                        .map(|bytes| Self::remote_file_open_result(spec, bytes))
+                    Self::read_remote_file_open_result(session, spec, &spec.path, &notification_tx)
                 } else {
-                    Self::resolve_remote_open_result(session, spec)
+                    Self::resolve_remote_open_result(session, spec, &notification_tx)
                 }
             })),
             move |open_finished, outcome| {
@@ -478,6 +597,7 @@ impl Fulgur {
 #[cfg(test)]
 mod tests {
     use super::super::{RemoteFileResult, RemoteOpenResult};
+    use crate::fulgur::files::line_ending::LineEnding;
     use crate::fulgur::{Fulgur, sync::ssh::url::RemoteSpec, ui::components_utils::UTF_8};
     use parking_lot::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -495,7 +615,6 @@ mod tests {
 
     fn make_remote_result() -> RemoteOpenResult {
         RemoteOpenResult::File(RemoteFileResult {
-            version: None,
             spec: RemoteSpec {
                 profile_id: None,
                 profile_read_only: false,
@@ -507,8 +626,10 @@ mod tests {
             },
             content: "ok".to_string(),
             encoding: UTF_8.to_string(),
+            line_ending: LineEnding::Lf,
             lossy: false,
             file_size: 2,
+            version: None,
         })
     }
 

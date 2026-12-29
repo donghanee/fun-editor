@@ -1,14 +1,19 @@
 mod dock_menu;
 mod lifecycle;
+mod mount;
 mod render;
 pub mod system_menus;
 
-use crate::fulgur::Fulgur;
+pub use lifecycle::open_registered_window;
+pub use mount::{fulgur_window_options, mount_fulgur_window};
+
+use crate::fulgur::{Fulgur, sync::ssh::url::RemoteSpec};
 use gpui_kit::{
     AnyWindowHandle, App, BorrowAppContext, Entity, EntityId, Global, WeakEntity, WindowId,
 };
+use indexmap::IndexMap;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use system_menus::WindowMenuTab;
 
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -16,8 +21,8 @@ mod tests;
 
 /// Window manager tracks all open Fulgur windows and provides cross-window operations
 pub struct WindowManager {
-    /// All open windows mapped by their `window_id`
-    windows: HashMap<WindowId, WeakEntity<Fulgur>>,
+    /// All open windows mapped by their `window_id`, in registration order.
+    windows: IndexMap<WindowId, WeakEntity<Fulgur>>,
     /// The last focused window for file opening
     last_focused: Option<WindowId>,
     /// Assigned display names (A, B, ..., Z, AA, ...) per window, allocated on registration
@@ -63,7 +68,7 @@ impl WindowManager {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            windows: HashMap::new(),
+            windows: IndexMap::new(),
             last_focused: None,
             window_names: HashMap::new(),
             next_name_index: 0,
@@ -91,7 +96,7 @@ impl WindowManager {
     /// - `window_id`: The ID of the window to unregister
     pub fn unregister(&mut self, window_id: WindowId) {
         log::debug!("Unregistering window {window_id:?}");
-        self.windows.remove(&window_id);
+        self.windows.shift_remove(&window_id);
         self.window_names.remove(&window_id);
         self.window_menu_tabs.remove(&window_id);
 
@@ -186,7 +191,7 @@ impl WindowManager {
             .map(std::string::String::as_str)
     }
 
-    /// Get all window entities
+    /// Get all window entities, in registration order
     ///
     /// ### Returns
     /// - `Vec<WeakEntity<Fulgur>>`: A vector of weak references to all open windows
@@ -195,7 +200,7 @@ impl WindowManager {
         self.windows.values().cloned().collect()
     }
 
-    /// Get all window IDs
+    /// Get all window IDs, in registration order
     ///
     /// ### Returns
     /// - `Vec<WindowId>`: A vector of all window IDs
@@ -285,15 +290,9 @@ impl WindowManager {
     /// - `Vec<Vec<WindowMenuTab>>`: One snapshot per window that has published one
     #[must_use]
     pub fn ordered_window_menu_tabs(&self) -> Vec<Vec<WindowMenuTab>> {
-        let mut named_ids: Vec<(&String, WindowId)> = self
-            .window_names
-            .iter()
-            .map(|(window_id, name)| (name, *window_id))
-            .collect();
-        named_ids.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-        named_ids
-            .into_iter()
-            .filter_map(|(_, window_id)| self.window_menu_tabs.get(&window_id).cloned())
+        self.windows
+            .keys()
+            .filter_map(|window_id| self.window_menu_tabs.get(window_id).cloned())
             .collect()
     }
 
@@ -308,7 +307,7 @@ impl WindowManager {
     /// - `Option<WindowId>`: The ID of the window that has the file open, if any
     pub fn find_window_with_file(
         &self,
-        path: &PathBuf,
+        path: &Path,
         current_window_id: WindowId,
         cx: &App,
     ) -> Option<WindowId> {
@@ -326,6 +325,33 @@ impl WindowManager {
             }
         }
         None
+    }
+
+    /// Find another window that has a remote file open
+    ///
+    /// ### Arguments
+    /// - `spec`: The remote location to search for, with its user resolved
+    /// - `current_window_id`: The current window ID to skip (can't read while already borrowed)
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `Some(WindowId)`: The ID of a window that has the remote file open
+    /// - `None`: No other window has it open
+    pub fn find_window_with_remote_spec(
+        &self,
+        spec: &RemoteSpec,
+        current_window_id: WindowId,
+        cx: &App,
+    ) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .filter(|(window_id, _)| **window_id != current_window_id)
+            .find(|(_, weak_entity)| {
+                weak_entity.upgrade().is_some_and(|entity| {
+                    entity.read(cx).find_tab_by_remote_spec(spec, cx).is_some()
+                })
+            })
+            .map(|(window_id, _)| *window_id)
     }
 }
 

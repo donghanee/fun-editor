@@ -1,4 +1,4 @@
-use crate::fulgur::settings::{ProfileId, ServerProfile};
+use crate::fulgur::settings::{ProfileId, ServerProfile, normalize_server_url};
 use crate::fulgur::utils::crypto_helper::{
     load_device_api_key_from_keychain, save_device_api_key_to_keychain,
 };
@@ -6,13 +6,12 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Entity};
 use parking_lot::Mutex;
 use std::sync::Arc;
-
-pub(super) const DEVICE_KEY_PLACEHOLDER: &str = "<Device Key>";
+use zeroize::Zeroizing;
 
 /// Rollback state for a Test-connection keychain write.
 pub(super) enum KeyRollback {
     NoWrite,
-    Written(Option<String>),
+    Written(Option<Zeroizing<String>>),
 }
 
 /// Form state shared between the sheet body, the Test connection button, and the Save handler.
@@ -25,7 +24,9 @@ pub(super) struct ProfileFormState {
     pub(super) device_key_input: Entity<InputState>,
     pub(super) is_active: Arc<Mutex<bool>>, //Per-profile activation flag held in a shared mutex
     pub(super) is_deduplication: Arc<Mutex<bool>>,
+    pub(super) remove_device_key: Arc<Mutex<bool>>, //Whether saving should delete the stored device key when no new one is typed
     pub(super) device_key_rollback: Arc<Mutex<KeyRollback>>, //Snapshot of the pre-test device key so Cancel can restore the keychain
+    pub(super) own_key_fingerprint: Option<String>, //Fingerprint of this device's encryption public key, shown so other devices can verify it
 }
 
 /// Build a profile draft from the current form values.
@@ -37,14 +38,16 @@ pub(super) struct ProfileFormState {
 /// - `cx`: The application context (used to read input values).
 ///
 /// ### Returns
-/// - `ServerProfile`: A profile struct populated from the form.
+/// - `ServerProfile`: A profile struct populated from the form, its server URL
+///   normalized by `normalize_server_url` when it passes validation.
 pub(super) fn build_profile_from_form(
     state: &ProfileFormState,
     existing_public_key: Option<String>,
     cx: &App,
 ) -> ServerProfile {
     let name = state.name_input.read(cx).value().trim().to_string();
-    let server_url = optional_text(&state.server_url_input.read(cx).value());
+    let server_url = optional_text(&state.server_url_input.read(cx).value())
+        .map(|url| normalize_server_url(&url).unwrap_or(url));
     let email = optional_text(&state.email_input.read(cx).value());
     ServerProfile {
         id: state.profile_id.clone(),
@@ -74,65 +77,59 @@ pub(super) fn optional_text(value: &str) -> Option<String> {
     }
 }
 
+/// What the form asks to do with the device key stored in the keychain.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum DeviceKeyEdit {
-    Untouched,
-    Clear,
+    Keep,
+    Remove,
     Set(String),
 }
 
-/// Read the current device key value from the form.
+/// Read what the form asks to do with the stored device key.
 ///
 /// ### Arguments
 /// - `state`: The shared form state.
 /// - `cx`: The application context.
 ///
 /// ### Returns
-/// - `DeviceKeyEdit::Untouched`: The user has not modified the placeholder.
-/// - `DeviceKeyEdit::Clear`: The user erased the field.
-/// - `DeviceKeyEdit::Set(value)`: The user typed a new key.
+/// - `DeviceKeyEdit::Set(value)`: The user typed a new key, returned trimmed.
+/// - `DeviceKeyEdit::Remove`: No key is typed and the user asked to remove the stored one.
+/// - `DeviceKeyEdit::Keep`: No key is typed and the stored one must stay.
 pub(super) fn read_device_key_edit(state: &ProfileFormState, cx: &App) -> DeviceKeyEdit {
-    let raw = state.device_key_input.read(cx).value().to_string();
-    if raw == DEVICE_KEY_PLACEHOLDER {
-        DeviceKeyEdit::Untouched
-    } else if raw.is_empty() {
-        DeviceKeyEdit::Clear
-    } else {
-        DeviceKeyEdit::Set(raw)
+    match optional_text(&state.device_key_input.read(cx).value()) {
+        Some(key) => DeviceKeyEdit::Set(key),
+        None if *state.remove_device_key.lock() => DeviceKeyEdit::Remove,
+        None => DeviceKeyEdit::Keep,
     }
 }
 
-/// Apply a `DeviceKeyEdit` to the keychain for a profile.
+/// Apply the form's device key choice to the keychain.
 ///
 /// ### Arguments
-/// - `profile_id`: The id whose keychain entries should be updated.
-/// - `edit`: The user's edit, as decoded by `read_device_key_edit`.
+/// - `state`: The shared form state.
+/// - `cx`: The application context.
+///
+/// ### Errors
+/// - Returns the underlying keychain error if the write fails.
 ///
 /// ### Returns
-/// - `Ok(true)`: A keychain write happened (set or clear).
-/// - `Ok(false)`: The user did not modify the field; nothing was written.
+/// - `Ok(())`: The keychain matches the form's choice.
 /// - `Err(anyhow::Error)`: The keychain operation failed.
-pub(super) fn apply_device_key_edit(
-    profile_id: &str,
-    edit: &DeviceKeyEdit,
-) -> anyhow::Result<bool> {
-    match edit {
-        DeviceKeyEdit::Untouched => Ok(false),
-        DeviceKeyEdit::Clear => {
-            save_device_api_key_to_keychain(profile_id, None)?;
-            Ok(true)
-        }
-        DeviceKeyEdit::Set(value) => {
-            save_device_api_key_to_keychain(profile_id, Some(value))?;
-            Ok(true)
-        }
-    }
+pub(super) fn apply_device_key_edit(state: &ProfileFormState, cx: &App) -> anyhow::Result<()> {
+    let new_key = match read_device_key_edit(state, cx) {
+        DeviceKeyEdit::Keep => return rollback_device_key(state),
+        DeviceKeyEdit::Remove => None,
+        DeviceKeyEdit::Set(key) => Some(key),
+    };
+    snapshot_device_key_for_rollback(state);
+    save_device_api_key_to_keychain(&state.profile_id, new_key.as_deref())
 }
 
 /// Snapshot the existing keychain device key for rollback, once per sheet session.
 ///
 /// ### Arguments
 /// - `state`: The shared form state holding the rollback slot.
-pub(super) fn snapshot_device_key_for_rollback(state: &ProfileFormState) {
+fn snapshot_device_key_for_rollback(state: &ProfileFormState) {
     let mut rollback = state.device_key_rollback.lock();
     if matches!(*rollback, KeyRollback::NoWrite) {
         let previous = match load_device_api_key_from_keychain(&state.profile_id) {
@@ -164,7 +161,10 @@ pub(super) fn snapshot_device_key_for_rollback(state: &ProfileFormState) {
 pub(super) fn rollback_device_key(state: &ProfileFormState) -> anyhow::Result<()> {
     let mut rollback = state.device_key_rollback.lock();
     if let KeyRollback::Written(previous) = &*rollback {
-        save_device_api_key_to_keychain(&state.profile_id, previous.as_deref())?;
+        save_device_api_key_to_keychain(
+            &state.profile_id,
+            previous.as_ref().map(|key| key.as_str()),
+        )?;
     }
     *rollback = KeyRollback::NoWrite;
     Ok(())
@@ -202,13 +202,14 @@ mod tests {
 #[cfg(all(test, feature = "gpui-test-support"))]
 pub(super) mod gpui_tests {
     use super::{
-        DEVICE_KEY_PLACEHOLDER, DeviceKeyEdit, KeyRollback, ProfileFormState,
-        apply_device_key_edit, build_profile_from_form, discard_device_key_rollback,
-        read_device_key_edit, rollback_device_key, snapshot_device_key_for_rollback,
+        DeviceKeyEdit, KeyRollback, ProfileFormState, apply_device_key_edit,
+        build_profile_from_form, discard_device_key_rollback, read_device_key_edit,
+        rollback_device_key, snapshot_device_key_for_rollback,
     };
     use crate::fulgur::utils::crypto_helper::{
         load_device_api_key_from_keychain, save_device_api_key_to_keychain,
     };
+    use crate::test_support::open_test_window;
     use gpui_kit::component::input::InputState;
     use gpui_kit::{App, AppContext, TestAppContext, Window, WindowOptions};
     use parking_lot::Mutex;
@@ -257,117 +258,96 @@ pub(super) mod gpui_tests {
             device_key_input: cx.new(|cx| InputState::new(window, cx).default_value(device_key)),
             is_active: Arc::new(Mutex::new(is_active)),
             is_deduplication: Arc::new(Mutex::new(is_deduplication)),
+            remove_device_key: Arc::new(Mutex::new(false)),
             device_key_rollback: Arc::new(Mutex::new(KeyRollback::NoWrite)),
+            own_key_fingerprint: None,
         }
     }
 
     #[gpui_kit::test]
     fn build_profile_round_trips_every_field(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                let state = make_form_state(
-                    "profile-1",
-                    false,
-                    "My Server",
-                    "https://example.com",
-                    "user@example.com",
-                    DEVICE_KEY_PLACEHOLDER,
-                    true,
-                    false,
-                    window,
-                    cx,
-                );
-                let public_key = Some("pubkey".to_string());
-                let profile = build_profile_from_form(&state, public_key.clone(), cx);
-                assert_eq!(profile.id, "profile-1");
-                assert_eq!(profile.name, "My Server");
-                assert_eq!(profile.server_url, Some("https://example.com".to_string()));
-                assert_eq!(profile.email, Some("user@example.com".to_string()));
-                assert_eq!(profile.public_key, public_key);
-                assert!(profile.is_active);
-                assert!(!profile.is_deduplication);
-                cx.new(|_| EmptyView)
-            })
-            .expect("failed to open test window");
+        open_test_window(cx, WindowOptions::default(), move |window, cx| {
+            let state = make_form_state(
+                "profile-1",
+                false,
+                "My Server",
+                "https://example.com",
+                "user@example.com",
+                "",
+                true,
+                false,
+                window,
+                cx,
+            );
+            let public_key = Some("pubkey".to_string());
+            let profile = build_profile_from_form(&state, public_key.clone(), cx);
+            assert_eq!(profile.id, "profile-1");
+            assert_eq!(profile.name, "My Server");
+            assert_eq!(profile.server_url, Some("https://example.com".to_string()));
+            assert_eq!(profile.email, Some("user@example.com".to_string()));
+            assert_eq!(profile.public_key, public_key);
+            assert!(profile.is_active);
+            assert!(!profile.is_deduplication);
+            cx.new(|_| EmptyView)
         });
     }
 
     #[gpui_kit::test]
     fn build_profile_normalizes_whitespace_fields(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                let state = make_form_state(
-                    "profile-2",
-                    true,
-                    "  Trimmed Name  ",
-                    "   ",
-                    "",
-                    DEVICE_KEY_PLACEHOLDER,
-                    false,
-                    true,
-                    window,
-                    cx,
-                );
-                let profile = build_profile_from_form(&state, None, cx);
-                assert_eq!(profile.name, "Trimmed Name");
-                assert_eq!(profile.server_url, None);
-                assert_eq!(profile.email, None);
-                assert_eq!(profile.public_key, None);
-                cx.new(|_| EmptyView)
-            })
-            .expect("failed to open test window");
+        open_test_window(cx, WindowOptions::default(), move |window, cx| {
+            let state = make_form_state(
+                "profile-2",
+                true,
+                "  Trimmed Name  ",
+                "   ",
+                "",
+                "",
+                false,
+                true,
+                window,
+                cx,
+            );
+            let profile = build_profile_from_form(&state, None, cx);
+            assert_eq!(profile.name, "Trimmed Name");
+            assert_eq!(profile.server_url, None);
+            assert_eq!(profile.email, None);
+            assert_eq!(profile.public_key, None);
+            cx.new(|_| EmptyView)
         });
     }
 
     #[gpui_kit::test]
     fn read_device_key_edit_classifies_each_state(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                let untouched = make_form_state(
-                    "p",
+        open_test_window(cx, WindowOptions::default(), move |window, cx| {
+            let cases = [
+                ("", false, DeviceKeyEdit::Keep),
+                ("  ", false, DeviceKeyEdit::Keep),
+                ("", true, DeviceKeyEdit::Remove),
+                (
+                    " secret-key ",
                     false,
-                    "n",
-                    "",
-                    "",
-                    DEVICE_KEY_PLACEHOLDER,
-                    true,
-                    false,
-                    window,
-                    cx,
-                );
-                assert!(matches!(
-                    read_device_key_edit(&untouched, cx),
-                    DeviceKeyEdit::Untouched
-                ));
-
-                let cleared = make_form_state("p", false, "n", "", "", "", true, false, window, cx);
-                assert!(matches!(
-                    read_device_key_edit(&cleared, cx),
-                    DeviceKeyEdit::Clear
-                ));
-
-                let set = make_form_state(
-                    "p",
-                    false,
-                    "n",
-                    "",
-                    "",
+                    DeviceKeyEdit::Set("secret-key".to_string()),
+                ),
+                (
                     "secret-key",
                     true,
-                    false,
-                    window,
-                    cx,
+                    DeviceKeyEdit::Set("secret-key".to_string()),
+                ),
+            ];
+            for (typed, remove, expected) in cases {
+                let state =
+                    make_form_state("p", false, "n", "", "", typed, true, false, window, cx);
+                *state.remove_device_key.lock() = remove;
+                assert_eq!(
+                    read_device_key_edit(&state, cx),
+                    expected,
+                    "typed {typed:?}, remove {remove}"
                 );
-                assert!(matches!(
-                    read_device_key_edit(&set, cx),
-                    DeviceKeyEdit::Set(value) if value == "secret-key"
-                ));
-                cx.new(|_| EmptyView)
-            })
-            .expect("failed to open test window");
+            }
+            cx.new(|_| EmptyView)
         });
     }
 
@@ -377,7 +357,7 @@ pub(super) mod gpui_tests {
         profile_id: &str,
         initial: Option<&str>,
         is_new: bool,
-        finish: impl FnOnce(&ProfileFormState),
+        finish: impl FnOnce(&ProfileFormState) + 'static,
         cx: &mut TestAppContext,
     ) -> Option<String> {
         let profile_id = profile_id.to_string();
@@ -385,32 +365,28 @@ pub(super) mod gpui_tests {
         let result = Arc::new(Mutex::new(None));
         let result_out = Arc::clone(&result);
         cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            cx.open_window(WindowOptions::default(), |window, cx| {
-                save_device_api_key_to_keychain(&profile_id, initial.as_deref())
-                    .expect("seed keychain");
-                let state = make_form_state(
-                    &profile_id,
-                    is_new,
-                    "n",
-                    "",
-                    "",
-                    "typed-key",
-                    true,
-                    false,
-                    window,
-                    cx,
-                );
-                snapshot_device_key_for_rollback(&state);
-                apply_device_key_edit(&profile_id, &read_device_key_edit(&state, cx))
-                    .expect("test-connection write");
-                finish(&state);
-                *result_out.lock() =
-                    load_device_api_key_from_keychain(&profile_id).expect("read keychain");
-                save_device_api_key_to_keychain(&profile_id, None).expect("clean keychain");
-                cx.new(|_| EmptyView)
-            })
-            .expect("failed to open test window");
+        open_test_window(cx, WindowOptions::default(), move |window, cx| {
+            save_device_api_key_to_keychain(&profile_id, initial.as_deref())
+                .expect("seed keychain");
+            let state = make_form_state(
+                &profile_id,
+                is_new,
+                "n",
+                "",
+                "",
+                "typed-key",
+                true,
+                false,
+                window,
+                cx,
+            );
+            apply_device_key_edit(&state, cx).expect("test-connection write");
+            finish(&state);
+            *result_out.lock() = load_device_api_key_from_keychain(&profile_id)
+                .expect("read keychain")
+                .map(|key| key.as_str().to_owned());
+            save_device_api_key_to_keychain(&profile_id, None).expect("clean keychain");
+            cx.new(|_| EmptyView)
         });
         result.lock().take()
     }

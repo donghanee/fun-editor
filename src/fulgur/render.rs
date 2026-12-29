@@ -11,7 +11,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    Anchor, AnyElement, App, Context, Empty, Entity, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, Styled, Window, div, px,
 };
 
@@ -103,12 +103,12 @@ impl Fulgur {
         register_action!(app_content, cx, ui::menus::ToggleColorPicker => toggle_color_picker);
         register_action!(app_content, cx, ui::menus::ToggleCommandPalette => toggle_command_palette);
         register_action!(app_content, cx, ui::menus::ViewLog => open_application_log);
+        register_action!(app_content, cx, ui::menus::OpenConfigFolder => open_config_folder);
         register_action!(app_content, cx, ui::menus::NextTab => on_next_tab);
         register_action!(app_content, cx, ui::menus::PreviousTab => on_previous_tab);
         register_action!(app_content, cx, ui::menus::JumpToLine => show_jump_to_line_dialog);
         register_action!(app_content, cx, ui::menus::SelectTheme => select_theme_sheet);
         register_action!(app_content, cx, ui::menus::About => call about);
-        register_action!(app_content, cx, ui::menus::SwitchTheme => switch_to_theme(.0, no_window));
         register_action!(app_content, cx, ui::tabs::tab_bar::CloseTabAction => on_close_tab_action(&action));
         register_action!(app_content, cx, ui::tabs::tab_bar::CloseTabsToLeft => on_close_tabs_to_left(&action));
         register_action!(app_content, cx, ui::tabs::tab_bar::CloseTabsToRight => on_close_tabs_to_right(&action));
@@ -119,6 +119,11 @@ impl Fulgur {
         register_action!(app_content, cx, ui::tabs::tab_bar::DuplicateTab => on_duplicate_tab(&action));
         register_action!(app_content, cx, ui::tabs::tab_bar::SetTabColor => on_set_tab_color(&action));
         register_action!(app_content, cx, ui::tabs::tab_bar::RenameTab => on_rename_tab(&action));
+        register_action!(app_content, cx, ui::tabs::tab_bar::FoldTab => on_fold_tab(&action));
+        register_action!(app_content, cx, ui::menus::FoldAll => on_fold_all(&action));
+        register_action!(app_content, cx, ui::menus::UnfoldAll => on_unfold_all(&action));
+        register_action!(app_content, cx, ui::menus::ToggleFold => on_toggle_fold(&action));
+        register_action!(app_content, cx, ui::menus::FoldAtLevel => on_fold_at_level(&action));
         register_action!(app_content, cx, ui::menus::OpenRecentFile => do_open_recent_file(.0));
         register_action!(app_content, cx, ui::menus::CheckForUpdates => check_for_updates);
         register_action!(app_content, cx, ui::menus::GetTheme => call_no_args ui::tabs::tab_bar::open_theme_repository);
@@ -132,7 +137,9 @@ impl Fulgur {
             app_content.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_external_paths_drop(paths, window, cx);
             }));
-        let search_bar_visible = self.search_bar.read(cx).is_visible();
+        let active_search_bar = self.active_search_bar(cx);
+        let search_bar_visible = self.active_search_bar_visible(cx);
+        let search_bar_owner = self.active_tab_id.map_or(0, |tab_id| tab_id.0);
         let markdown_toolbar_visible = self.markdown_toolbar_visible(cx);
         let csv_toolbar_visible = self.csv_toolbar_visible(cx);
         let color_picker_bar_visible = self.color_picker_bar.read(cx).is_visible();
@@ -165,10 +172,14 @@ impl Fulgur {
                 window,
                 cx,
             ))
-            .children(ui::motion::revealed_bar(
+            .children(ui::motion::revealed_owned_bar(
                 "search-bar-reveal",
+                search_bar_owner,
                 search_bar_visible,
-                || self.search_bar.clone().into_any_element(),
+                || match active_search_bar {
+                    Some(bar) => bar.into_any_element(),
+                    None => Empty.into_any_element(),
+                },
                 window,
                 cx,
             ))
@@ -179,7 +190,12 @@ impl Fulgur {
                 window,
                 cx,
             ));
-        if matches!(self.active_tab(cx), Some(Tab::Editor(_) | Tab::Shell(_))) {
+        if matches!(self.active_tab(cx), Some(Tab::Editor(_) | Tab::Shell(_)))
+            || cx
+                .global::<crate::fulgur::shared_state::SharedAppState>()
+                .available_update
+                .is_some()
+        {
             app_content = app_content.child(self.status_bar.clone());
         }
         app_content = app_content.child(Self::render_external_file_drop_overlay(window, cx));
@@ -231,19 +247,27 @@ impl Fulgur {
             .into_any_element()
     }
 
-    /// Render a persistent warning when session recovery is running in memory only.
+    /// Render a persistent warning while session state is not being saved durably.
     ///
     /// ### Arguments
     /// - `cx`: The application context used to read shared storage state and theme colors
     ///
     /// ### Returns
-    /// - `Some(impl IntoElement)`: A warning banner describing the startup database failure
-    /// - `None`: Session state is backed by durable storage
+    /// - `Some(impl IntoElement)`: A warning banner describing the storage failure
+    /// - `None`: Session state is being written to durable storage
     fn render_session_persistence_warning(cx: &App) -> Option<impl IntoElement + use<>> {
-        let error = Self::shared_state(cx)
-            .state_writer
-            .persistence_error()?
-            .to_string();
+        let state_writer = &Self::shared_state(cx).state_writer;
+        let message = match state_writer.persistence_error() {
+            Some(error) => crate::fulgur::i18n::format(
+                format_args!(
+                    "Session recovery is unavailable. Open tabs and unsaved buffers will be lost when Fun Editor closes. {error}"
+                ),
+                format_args!(
+                    "세션을 복구할 수 없습니다. Fun Editor를 종료하면 열린 탭과 저장하지 않은 내용이 사라집니다. {error}"
+                ),
+            ),
+            None => state_writer.write_failure()?,
+        };
         Some(
             div()
                 .id("session-persistence-warning")
@@ -255,10 +279,7 @@ impl Fulgur {
                 .bg(cx.theme().warning)
                 .text_color(cx.theme().warning_foreground)
                 .text_sm()
-                .child(crate::fulgur::i18n::format(
-format_args!("Session recovery is unavailable. Open tabs and unsaved buffers will be lost when Fun Editor closes. {error}"),
-format_args!("세션을 복구할 수 없습니다. Fun Editor를 종료하면 열린 탭과 저장하지 않은 내용이 사라집니다. {error}"),
-)),
+                .child(message),
         )
     }
 
@@ -343,11 +364,13 @@ format_args!("세션을 복구할 수 없습니다. Fun Editor를 종료하면 �
                 .tab_index_of(self.active_tab_id.unwrap_or(restored_tab_id), cx)
                 .or_else(|| self.tab_index_of(restored_tab_id, cx))
         {
-            if self.tabs[index]
-                .read(cx)
-                .as_editor()
-                .is_some_and(|tab| tab.awaiting_remote_content)
-            {
+            if self.tabs[index].read(cx).as_editor().is_some_and(|tab| {
+                tab.awaiting_content
+                    && matches!(
+                        tab.location,
+                        crate::fulgur::editor_tab::TabLocation::Remote(_)
+                    )
+            }) {
                 return;
             }
             self.set_active_tab(index, window, cx);
@@ -359,7 +382,7 @@ format_args!("세션을 복구할 수 없습니다. Fun Editor를 종료하면 �
     /// ### Arguments
     /// - `cx`: The application context
     fn refresh_window_title(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.active_tab(cx).map(Tab::title);
+        let title = self.active_tab(cx).map(|tab| tab.title(cx));
         if let Some(title) = title {
             let name = cx
                 .global::<crate::fulgur::window_manager::WindowManager>()

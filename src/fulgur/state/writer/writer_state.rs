@@ -1,5 +1,6 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
 use super::mailbox::SnapshotMailbox;
+use super::write_health::{Announcement, WriteHealth, WriteTarget};
 use crate::fulgur::state::db::StateDb;
 use crate::fulgur::state::persistence::WindowsState;
 use std::sync::{Arc, mpsc};
@@ -11,6 +12,8 @@ pub(super) struct WriterState {
     mailbox: Arc<SnapshotMailbox>,
     db: Option<StateDb>,
     last_write_at: Option<Instant>,
+    health: Arc<WriteHealth>,
+    durable: bool,
 }
 
 impl WriterState {
@@ -20,6 +23,7 @@ impl WriterState {
     /// - `throttle`: Minimum delay between two consecutive asynchronous writes.
     /// - `mailbox`: Shared mailbox asynchronous snapshots are handed through.
     /// - `db`: The state database, absent when none could be opened.
+    /// - `health`: Shared record the outcome of each durable write is reported to.
     ///
     /// ### Returns
     /// - `Self`: Bookkeeping with no write history.
@@ -27,12 +31,37 @@ impl WriterState {
         throttle: Duration,
         mailbox: Arc<SnapshotMailbox>,
         db: Option<StateDb>,
+        health: Arc<WriteHealth>,
     ) -> Self {
+        let durable = db.as_ref().is_some_and(|db| db.fallback_error().is_none());
         Self {
             throttle,
             mailbox,
             db,
             last_write_at: None,
+            health,
+            durable,
+        }
+    }
+
+    /// Report the outcome of a write to the shared health record.
+    ///
+    /// ### Arguments
+    /// - `target`: What the write was persisting.
+    /// - `result`: The outcome of the write.
+    /// - `announcement`: Whether a new failure is announced by the writer.
+    fn report<T>(
+        &self,
+        target: WriteTarget,
+        result: &anyhow::Result<T>,
+        announcement: Announcement,
+    ) {
+        if !self.durable {
+            return;
+        }
+        match result {
+            Ok(_) => self.health.record_success(target),
+            Err(error) => self.health.record_failure(target, error, announcement),
         }
     }
 
@@ -125,19 +154,43 @@ impl WriterState {
             );
             return;
         };
-        match db.apply_remote_history(&history) {
+        let result = db.apply_remote_history(&history);
+        match &result {
             Ok(rows) => log::debug!("Remote history written ({rows} rows changed)"),
             Err(e) => log::error!("State writer failed to save the remote history: {e}"),
         }
+        self.report(WriteTarget::RemoteHistory, &result, Announcement::Notify);
+    }
+
+    /// Write the device key pins waiting in the mailbox, if any.
+    pub(super) fn flush_device_key_pins(&mut self) {
+        let Some(pins) = self.mailbox.take_device_key_pins() else {
+            return;
+        };
+        let Some(db) = self.db.as_mut() else {
+            log::error!(
+                "State writer failed to save the device key pins: no state database is available"
+            );
+            return;
+        };
+        let result = db.apply_device_key_pins(&pins);
+        match &result {
+            Ok(rows) => log::debug!("Device key pins written ({rows} rows changed)"),
+            Err(e) => log::error!("State writer failed to save the device key pins: {e}"),
+        }
+        self.report(WriteTarget::DeviceKeyPins, &result, Announcement::Notify);
     }
 
     /// Write the snapshot waiting in the mailbox, ignoring the throttle.
     pub(super) fn flush_mailbox(&mut self) {
-        if let Some(state) = self.mailbox.take()
-            && let Err(e) = self.write(&state)
-        {
+        let Some(state) = self.mailbox.take() else {
+            return;
+        };
+        let result = self.write(&state);
+        if let Err(ref e) = result {
             log::error!("State writer failed to save state: {e}");
         }
+        self.report(WriteTarget::Session, &result, Announcement::Notify);
     }
 
     /// Write a snapshot whose caller is waiting for the result.
@@ -155,6 +208,7 @@ impl WriterState {
         if let Err(ref e) = result {
             log::error!("State writer failed to save state: {e}");
         }
+        self.report(WriteTarget::Session, &result, Announcement::CallerReports);
         if reply.send(result).is_err() {
             log::warn!("State writer reply channel dropped before result was read");
         }
@@ -163,6 +217,7 @@ impl WriterState {
     /// Flush anything outstanding and leave the database ready for next launch.
     pub(super) fn shut_down(&mut self) {
         self.flush_remote_history();
+        self.flush_device_key_pins();
         self.flush_mailbox();
         if let Some(db) = self.db.as_ref() {
             db.checkpoint();

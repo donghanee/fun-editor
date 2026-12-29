@@ -1,8 +1,12 @@
 // Modified for Fun Editor. Original Fulgur license and notices apply.
 pub mod atomic_write;
 pub mod crypto_helper;
+pub mod drop_guard;
 pub mod http;
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
+pub mod http_agent;
+#[cfg(any(windows, unix))]
+pub mod instance_key;
+#[cfg(any(windows, unix))]
 pub mod ipc_protocol;
 #[cfg(target_os = "windows")]
 pub mod jump_list;
@@ -11,12 +15,16 @@ pub mod markdown_images;
 pub mod markdown_links;
 pub(crate) mod markdown_math;
 pub mod paths;
+pub mod portable;
 pub mod retry;
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
 pub mod sandbox;
 pub mod sanitize;
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, unix))]
 pub mod single_instance;
+pub mod startup_error;
 pub mod updater;
 pub mod utilities;
+#[cfg(target_os = "windows")]
+pub mod windows_pipe;
 pub mod worker;

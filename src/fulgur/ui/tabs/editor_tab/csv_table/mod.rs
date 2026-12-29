@@ -11,13 +11,13 @@ mod tests;
 use std::ops::Range;
 
 use gpui_kit::component::{
-    input::{EditorState, InputState},
+    input::{EditorState, TextareaState},
     table::{Column, TableEvent, TableState},
 };
 use gpui_kit::{App, Context, Entity, SharedString, Window, px};
 
 use super::replace_editor_text_undoable;
-use crate::fulgur::files::csv_support::{CsvData, CsvDialect, serialize_csv};
+use crate::fulgur::files::csv_support::{CsvData, CsvDialect, header_record, serialize_csv};
 
 /// Fixed width of the synthetic row-number column.
 const ROW_NUMBER_COLUMN_WIDTH: f32 = 52.0;
@@ -52,12 +52,16 @@ enum CsvSelection {
 
 /// A [`TableDelegate`] that renders and edits CSV data over a canonical buffer.
 pub struct CsvTableDelegate {
+    /// The column headers, padded to the widest row.
     headers: Vec<String>,
+    /// The header record's field count in the document, kept in step with
+    /// column edits so the padding in `headers` is never written back.
+    header_len: usize,
     rows: Vec<Vec<String>>,
     columns: Vec<Column>,
     dialect: CsvDialect,
     content: Entity<EditorState>,
-    dialog_input: Entity<InputState>,
+    dialog_input: Entity<TextareaState>,
     /// The most recent selection event received via `attach_selection_tracking`.
     last_selection: Option<CsvSelection>,
     /// The row range the table last reported as visible.
@@ -83,11 +87,12 @@ impl CsvTableDelegate {
         data: CsvData,
         dialect: CsvDialect,
         content: Entity<EditorState>,
-        dialog_input: Entity<InputState>,
+        dialog_input: Entity<TextareaState>,
     ) -> Self {
         let columns = Self::compute_columns(&data.headers, &data.rows);
         Self {
             headers: data.headers,
+            header_len: data.header_len,
             rows: data.rows,
             columns,
             dialect,
@@ -242,7 +247,8 @@ impl CsvTableDelegate {
     /// - `window`: The active window
     /// - `cx`: The table state context
     fn commit_to_buffer(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
-        let text = match serialize_csv(&self.headers, &self.rows, &self.dialect) {
+        let headers = header_record(&self.headers, self.header_len);
+        let text = match serialize_csv(headers, &self.rows, &self.dialect) {
             Ok(text) => text,
             Err(error) => {
                 log::error!("Refusing to commit CSV edit, serialization failed: {error}");
@@ -259,13 +265,22 @@ impl CsvTableDelegate {
         }
     }
 
-    /// Refresh delegate columns, write the model back to the buffer, and
+    /// Apply a model edit, then write the model back to the buffer and
     /// schedule the owning table's cached layout refresh.
     ///
     /// ### Arguments
     /// - `window`: The active window
     /// - `cx`: The table state context
-    fn commit_and_refresh(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+    /// - `edit`: Mutates the model and returns whether anything changed
+    fn edit_and_commit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+        edit: impl FnOnce(&mut Self) -> bool,
+    ) {
+        if !self.content.read(cx).is_editable() || !edit(self) {
+            return;
+        }
         self.refresh_columns();
         self.commit_to_buffer(window, cx);
         Self::schedule_table_refresh(cx);

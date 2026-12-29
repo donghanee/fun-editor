@@ -7,8 +7,9 @@ use crate::fulgur::{
         editor_tab::EditorTab, markdown_preview_tab::MarkdownPreviewTab, settings_tab::SettingsTab,
     },
 };
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::input::{EditorState, InputEvent};
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Window};
+use std::path::Path;
 
 /// Stable identifier of a tab, unique within a window for the process lifetime
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -57,14 +58,17 @@ impl Tab {
 
     /// Get the tab title
     ///
+    /// ### Arguments
+    /// - `cx`: The application context, used to read a preview's source tab
+    ///
     /// ### Returns
     /// - `SharedString`: The title of the tab
-    pub fn title(&self) -> SharedString {
+    pub fn title(&self, cx: &App) -> SharedString {
         match self {
             Tab::Editor(tab) => tab.title.clone(),
             Tab::Shell(tab) => tab.title.clone(),
             Tab::Settings(tab) => tab.title.clone(),
-            Tab::MarkdownPreview(tab) => tab.title.clone(),
+            Tab::MarkdownPreview(tab) => tab.title(cx),
         }
     }
 
@@ -89,6 +93,20 @@ impl Tab {
             Tab::Editor(tab) => Some(tab),
             _ => None,
         }
+    }
+
+    /// Check whether this is an editor tab backed by the given file path
+    ///
+    /// ### Arguments
+    /// - `path`: The file path to compare against
+    ///
+    /// ### Returns
+    /// - `true`: If this is an editor tab whose file path equals `path`
+    /// - `false`: Otherwise, including untitled, remote and non-editor tabs
+    pub fn has_file_path(&self, path: &Path) -> bool {
+        self.as_editor()
+            .and_then(EditorTab::file_path)
+            .is_some_and(|tab_path| tab_path == path)
     }
 
     /// Get the Markdown preview tab if this is a preview tab
@@ -144,6 +162,7 @@ impl Tab {
                 return;
             }
             if let Tab::Editor(editor_tab) = this {
+                editor_tab.record_content_change();
                 if editor_tab.invalidate_csv_table_on_external_change(cx) {
                     cx.notify();
                 }
@@ -218,9 +237,7 @@ impl Tab {
             return false;
         }
         editor_tab.title = SharedString::from(name.to_owned());
-        let content = editor_tab.content.read(cx).text().to_string();
-        let language =
-            crate::fulgur::languages::supported_languages::language_from_content(name, &content);
+        let language = editor_tab.detect_language(name, cx);
         self.force_language(cx, language);
         cx.notify();
         true
@@ -339,6 +356,34 @@ impl Fulgur {
     #[must_use]
     pub fn get_active_editor_tab<'a>(&self, cx: &'a App) -> Option<&'a EditorTab> {
         self.active_tab(cx).and_then(Tab::as_editor)
+    }
+
+    /// Get the content entity of the active editor tab
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `Some(Entity<EditorState>)`: The active editor tab's content
+    /// - `None`: If there is no active editor tab
+    #[must_use]
+    pub fn active_editor_content(&self, cx: &App) -> Option<Entity<EditorState>> {
+        self.get_active_editor_tab(cx)
+            .map(|editor_tab| editor_tab.content.clone())
+    }
+
+    /// Get the content entity of the active editor tab when it accepts user edits
+    ///
+    /// ### Arguments
+    /// - `cx`: The application context
+    ///
+    /// ### Returns
+    /// - `Some(Entity<EditorState>)`: The active editor tab's content, editable
+    /// - `None`: If there is no active editor tab, or its buffer is locked
+    #[must_use]
+    pub fn active_editable_content(&self, cx: &App) -> Option<Entity<EditorState>> {
+        self.active_editor_content(cx)
+            .filter(|content| content.read(cx).is_editable())
     }
 
     /// Borrow an editor tab by its stable identifier

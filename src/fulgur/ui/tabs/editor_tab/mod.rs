@@ -1,31 +1,39 @@
 // Modified for Funiz Editor. Original Fulgur license and notices apply.
 mod constructors;
 mod csv_table;
+mod folding;
 pub mod hex_color_provider;
 mod location;
 mod navigation;
 mod operations;
 
 #[cfg(all(test, feature = "gpui-test-support"))]
+mod multi_cursor_interaction_tests;
+#[cfg(all(test, feature = "gpui-test-support"))]
 mod read_only_tests;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests;
 
 pub use csv_table::CsvTableDelegate;
+pub use folding::{FoldCommand, MAX_FOLD_LEVEL, apply_fold_command};
 pub use location::TabLocation;
 pub use navigation::{Jump, extract_line_number};
 pub use operations::{replace_editor_range, replace_editor_text, replace_editor_text_undoable};
 
-use gpui_kit::component::input::{EditorState, InputState, Rope, TabSize};
+use gpui_kit::component::input::{EditorState, Rope, TabSize};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Window};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
 use crate::fulgur::files::csv_support::{DEFAULT_DELIMITER, detect_delimiter, parse_csv};
+use crate::fulgur::files::line_ending::LineEnding;
 use crate::fulgur::languages::supported_languages::{SupportedLanguage, language_registry_name};
 use crate::fulgur::settings::EditorSettings;
+use crate::fulgur::sync::ssh::sftp::RemoteBaseline;
+use crate::fulgur::ui::bars::search_bar::{SearchBarSnapshot, TabSearchBar};
+use crate::fulgur::ui::components_utils::UNTITLED;
 use crate::fulgur::ui::tabs::color_tag::ColorTag;
 use crate::fulgur::ui::tabs::tab::TabId;
 
@@ -44,6 +52,31 @@ pub fn is_large_file(content_len: usize) -> bool {
     content_len as u64 > LARGE_FILE_THRESHOLD_BYTES
 }
 
+/// Derive the tab title of a local file from its path.
+///
+/// ### Arguments
+/// - `path`: The local file path
+///
+/// ### Returns
+/// - `SharedString`: The file name, or `UNTITLED` when the path has no
+///   UTF-8 file name
+pub(crate) fn local_file_title(path: &Path) -> SharedString {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(UNTITLED)
+        .to_string()
+        .into()
+}
+
+/// How a session snapshot learns that a local tab's file is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMissingProbe {
+    /// Trust the deletions the file watcher reported, without touching the disk.
+    Reported,
+    /// Also `stat` the file, for blocking snapshots taken while files are not watched.
+    Stat,
+}
+
 /// Which surface a CSV-language tab is currently editing through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsvViewMode {
@@ -51,10 +84,11 @@ pub enum CsvViewMode {
     Text,
 }
 
-/// Fingerprint of editor text used to reject stale asynchronous work.
+/// Edit generation and byte length of a tab's buffer, used to reject stale
+/// asynchronous work without reading the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ContentRevision {
-    hash: u64,
+    generation: u64,
     len: usize,
 }
 
@@ -72,8 +106,13 @@ pub struct EditorTab {
     /// saved or loaded version of this file.
     pub saved_baseline_known: bool,
     pub restore_cursor: Option<gpui_kit::component::input::Position>,
-    pub remote_version: Option<[u8; 32]>,
     pub encoding: String,
+    /// The line-ending style the buffer is written back with. The buffer of an
+    /// `Lf` or `Crlf` tab holds `\n` terminators only (see `files::line_ending`).
+    pub line_ending: LineEnding,
+    /// The line-ending style of the saved version, so that converting the line
+    /// endings alone makes the tab modified.
+    pub(crate) saved_line_ending: LineEnding,
     /// Whether the file was decoded lossily (undecodable bytes replaced).
     pub lossy_decode: bool,
     pub language: SupportedLanguage,
@@ -82,8 +121,16 @@ pub struct EditorTab {
     pub file_size_bytes: Option<u64>,
     /// For a local file, the disk modification time of the version the buffer
     /// is based on (set on open, reload, save and conflict resolution, never by
-    /// a later `stat`).
+    /// a later `stat`). For a remote file, the server's modification time of that
+    /// version, informative only: saves compare `remote_baseline`.
     pub file_last_modified: Option<SystemTime>,
+    /// Whether the file watcher reported this local file deleted since the
+    /// buffer last matched a disk version, so the buffer is its only copy.
+    /// Cleared by `record_disk_version`.
+    pub file_missing: bool,
+    /// For a remote file, the version the buffer is based on, which a save checks
+    /// the server against. Unknown for recovered unsaved edits.
+    pub remote_baseline: RemoteBaseline,
     pub large_file: bool,
     /// Whether the document color provider currently reports colors.
     pub highlight_colors: bool,
@@ -106,9 +153,15 @@ pub struct EditorTab {
     /// `--read-only` command-line flag. Set through `make_read_only`, and absent
     /// from `TabState` so that it is never persisted.
     pub read_only: bool,
-    /// Whether this is a restored remote tab whose file has not been read yet,
-    /// so its buffer says nothing about the remote file.
-    pub awaiting_remote_content: bool,
+    /// Whether this is a restored tab (local or remote) whose file has not been
+    /// read yet, so its buffer says nothing about the file.
+    pub awaiting_content: bool,
+    /// The tab's own search bar, created on the first Find and dropped with the
+    /// tab. Never persisted; a window transfer carries it as a `SearchBarSnapshot`.
+    pub(crate) search_bar: Option<TabSearchBar>,
+    /// Number of `InputEvent::Change` events the content subscription has seen,
+    /// read through `content_revision`.
+    edit_generation: u64,
     /// Subscription to the content entity keeping `modified` current. Owned by
     /// the tab entity, attached by `Tab::attach_content_subscription`, and
     /// replaced whenever the content entity is swapped.
@@ -131,21 +184,26 @@ pub struct TabTransferData {
     /// loaded version of the file.
     pub saved_baseline_known: bool,
     pub restore_cursor: Option<gpui_kit::component::input::Position>,
-    pub remote_version: Option<[u8; 32]>,
     pub encoding: String,
+    pub line_ending: LineEnding,
+    pub saved_line_ending: LineEnding,
     pub lossy_decode: bool,
     pub language: SupportedLanguage,
     pub show_markdown_toolbar: bool,
     pub show_markdown_preview: bool,
     pub file_size_bytes: Option<u64>,
     pub file_last_modified: Option<SystemTime>,
+    pub file_missing: bool,
+    pub remote_baseline: RemoteBaseline,
     pub cursor_position: gpui_kit::component::input::Position,
     pub csv_view_mode: CsvViewMode,
     pub csv_delimiter: u8,
     pub color_tag: Option<ColorTag>,
     pub log_view: bool,
     pub read_only: bool,
-    pub awaiting_remote_content: bool,
+    pub awaiting_content: bool,
+    /// The search bar state, restored on arrival without moving the caret.
+    pub search: Option<SearchBarSnapshot>,
 }
 
 /// Parameters for creating an editor tab as a duplicate of another
@@ -154,6 +212,7 @@ pub struct FromDuplicateParams {
     pub title: SharedString,
     pub current_content: String,
     pub encoding: String,
+    pub line_ending: LineEnding,
     pub lossy_decode: bool,
     pub language: SupportedLanguage,
 }
@@ -180,16 +239,25 @@ pub(crate) fn initial_csv_state(language: SupportedLanguage, content: &str) -> (
 }
 
 impl EditorTab {
-    /// Capture the current editor text as a lightweight revision token.
+    /// Capture the buffer's current revision, in constant time.
     ///
     /// ### Arguments
     /// - `cx`: The application context
     ///
     /// ### Returns
-    /// - `ContentRevision`: A hash and byte length representing the current text
+    /// - `ContentRevision`: A token that changes with every delivered buffer
+    ///   change and every change of the buffer's byte length
     pub(crate) fn content_revision(&self, cx: &App) -> ContentRevision {
-        let (hash, len) = content_fingerprint_from_rope(self.content.read(cx).text());
-        ContentRevision { hash, len }
+        ContentRevision {
+            generation: self.edit_generation,
+            len: self.content.read(cx).text().len(),
+        }
+    }
+
+    /// Advance the edit generation after the content entity reported a change.
+    /// Called by the tab's content subscription for every `InputEvent::Change`.
+    pub(crate) fn record_content_change(&mut self) {
+        self.edit_generation = self.edit_generation.wrapping_add(1);
     }
 
     /// Lock this tab against edits for the rest of its lifetime.
@@ -206,26 +274,26 @@ impl EditorTab {
         });
     }
 
-    /// Flag this tab as a placeholder for a remote file that has not been read yet.
+    /// Flag this tab as a placeholder for a file that has not been read yet.
     ///
     /// The buffer is locked here and not only by the rendered `Editor`, because a
     /// tab that is not active, or a CSV tab in table view, does not render one.
     ///
     /// ### Arguments
     /// - `cx`: The application context
-    pub fn mark_awaiting_remote_content(&mut self, cx: &mut App) {
-        self.awaiting_remote_content = true;
+    pub fn mark_awaiting_content(&mut self, cx: &mut App) {
+        self.awaiting_content = true;
         self.content.update(cx, |state, cx| {
             state.set_readonly(true, cx);
         });
     }
 
-    /// Clear the placeholder state once the remote file's content is in the buffer.
+    /// Clear the placeholder state once the file's content is in the buffer.
     ///
     /// ### Arguments
     /// - `cx`: The application context
-    pub fn finish_awaiting_remote_content(&mut self, cx: &mut App) {
-        self.awaiting_remote_content = false;
+    pub fn finish_awaiting_content(&mut self, cx: &mut App) {
+        self.awaiting_content = false;
         let stays_locked = self.blocks_user_edits();
         self.content.update(cx, |state, cx| {
             state.set_readonly(stays_locked, cx);
@@ -235,10 +303,10 @@ impl EditorTab {
     /// Whether the user is currently prevented from editing this tab's buffer.
     ///
     /// ### Returns
-    /// - `true`: The tab is read-only, in log view, or awaiting its remote content
+    /// - `true`: The tab is read-only, in log view, or awaiting its file content
     /// - `false`: The buffer can be edited
     pub fn blocks_user_edits(&self) -> bool {
-        self.read_only || self.log_view || self.awaiting_remote_content
+        self.read_only || self.log_view || self.awaiting_content
     }
 
     /// Whether this tab is an untitled tab holding nothing but whitespace.
@@ -304,9 +372,9 @@ impl EditorTab {
         }
 
         let content = self.content.clone();
-        let dialog_input = cx.new(|cx| InputState::new(window, cx));
+        let dialog_input = CsvTableDelegate::new_edit_input(window, cx);
         let delegate = CsvTableDelegate::new(outcome.data, outcome.dialect, content, dialog_input);
-        let columns_movable = !self.read_only;
+        let columns_movable = !self.blocks_user_edits();
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .col_movable(columns_movable)
@@ -387,8 +455,11 @@ pub(crate) fn content_fingerprint_from_rope(content: &Rope) -> (u64, usize) {
 pub struct FromFileParams {
     pub id: TabId,
     pub path: std::path::PathBuf,
+    /// The buffer text, in the form `LineEnding::normalize` produces
     pub contents: String,
     pub encoding: String,
+    /// The line-ending style the file is written back with
+    pub line_ending: LineEnding,
     pub is_modified: bool,
     /// Disk modification time of the version `contents` is based on.
     pub file_last_modified: Option<SystemTime>,

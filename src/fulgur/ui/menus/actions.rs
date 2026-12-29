@@ -40,14 +40,14 @@ actions!(
         ToggleSoftWrap,
         ToggleCommandPalette,
         ViewLog,
+        OpenConfigFolder,
         ShowRemoteUrlHistory,
         GoToParentFolder,
+        FoldAll,
+        UnfoldAll,
+        ToggleFold,
     ]
 );
-
-#[derive(Action, Clone, PartialEq)]
-#[action(namespace = fulgur, no_json)]
-pub struct SwitchTheme(pub SharedString);
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = fulgur, no_json)]
@@ -60,3 +60,8 @@ pub struct DockActivateTab(pub PathBuf);
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = fulgur, no_json)]
 pub struct DockActivateTabByTitle(pub SharedString);
+
+/// Fold the blocks at one nesting level of the active editor (1 is the outermost)
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = fulgur, no_json)]
+pub struct FoldAtLevel(pub usize);
